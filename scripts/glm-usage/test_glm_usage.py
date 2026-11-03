@@ -372,9 +372,19 @@ M = 1_000_000
 
 def test_kimi_k3_price_and_cache_creation_at_input_price():
     # 输入 20 / 缓存命中 2 / 输出 100; cache_creation 按输入单价(= 官方 5min 档缓存写入价)
-    assert approx(agg.record_cny(rec("a", "2026-09-17T03:00:00Z", model="kimi-k3", i=M, cr=M, cc=M, o=M)), 20 + 2 + 20 + 100)
+    # 各类 token 数量取不同值, 单价填错列(如输出与缓存命中互换)才测得出来
+    assert approx(agg.record_cny(rec("a", "2026-09-17T03:00:00Z", model="kimi-k3", i=M, cr=2 * M, cc=3 * M, o=5 * M)), 20 + 2 * 2 + 3 * 20 + 5 * 100)
     # Kimi 不分时段: 周末同价
     assert approx(agg.record_cny(rec("b", "2026-09-19T03:00:00Z", model="kimi-k3", i=M)), 20)
+
+
+def test_kimi_k31_pro_price():
+    # 输入 13 / 缓存命中 1.3 / 输出 68; cache_creation 同 K3 按输入单价(= 官方 5min 档缓存写入价)
+    assert approx(agg.record_cny(rec("a", "2026-10-29T02:00:00Z", model="kimi-k3.1-pro", i=M, cr=2 * M, cc=3 * M, o=5 * M)), 13 + 2 * 1.3 + 3 * 13 + 5 * 68)
+    assert agg.price_key("kimi-k3.1-pro") == ("kimi-k3.1-pro", False)
+    # 带日期的版本名不猜, 只能经别名表映射
+    assert agg.price_key("kimi-k3-1-pro-999999") == (None, False)
+    assert agg.price_key("kimi-k3-1-pro-999999", {"kimi-k3-1-pro-999999": "kimi-k3.1-pro"}) == ("kimi-k3.1-pro", True)
 
 
 def test_deepseek_peak_offpeak_by_beijing_time():

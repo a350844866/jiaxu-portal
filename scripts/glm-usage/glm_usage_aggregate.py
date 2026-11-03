@@ -69,7 +69,7 @@ QUOTA = {
 PRICING_SOURCES = {
     "zhipu": {"url": "https://docs.bigmodel.cn/cn/guide/start/pricing", "fetched_at": "2026-09-15"},
     "deepseek": {"url": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing", "fetched_at": "2026-09-20"},
-    "kimi": {"url": "https://platform.kimi.com/docs/pricing/chat", "fetched_at": "2026-09-20"},
+    "kimi": {"url": "https://platform.kimi.com/docs/pricing/chat", "fetched_at": "2026-11-03"},
 }
 PRICING = {
     "glm-5.3": [(None, 8.0, 28.0, 2.0)],
@@ -84,13 +84,15 @@ PRICING = {
     # Kimi K3 另有缓存写入价 (TTL 5min 20 / 1h 40): 网关 usage 不回 cache_creation(实测恒 0), 写入量无从区分;
     # 默认 5min 档写入价 = 缓存未命中输入价, 按输入单价计在默认 TTL 下金额等价
     "kimi-k3": [(None, 20.0, 100.0, 2.0)],
+    # Kimi K3.1 Pro: 缓存写入 TTL 5min 13 / 1h 26, 同 K3 按输入单价计
+    "kimi-k3.1-pro": [(None, 13.0, 68.0, 1.3)],
 }
 # 价目 key → 厂商(决定快照里列哪些价目来源). 显式列出, 不按名字前缀推断; 与 PRICING 的一致性由单测钉住.
 # 新增厂商时 portal 侧 glm-usage-pure.ts 的 OFFICIAL_PRICING_SITES 白名单要同步, 否则卡片会漏掉该来源链接
 PRICING_VENDOR = {
     "glm-5.3": "zhipu", "glm-5.3-flash": "zhipu", "glm-5.2": "zhipu", "glm-5.1": "zhipu", "glm-5-turbo": "zhipu", "glm-5": "zhipu",
     "deepseek-flash": "deepseek", "deepseek-v4-pro": "deepseek",
-    "kimi-k3": "kimi",
+    "kimi-k3": "kimi", "kimi-k3.1-pro": "kimi",
 }
 # 官方公开的别名: DeepSeek 价格页写明 API 名 deepseek-flash = DeepSeek-V4.1-Flash、deepseek-v4-pro = DeepSeek-V4-Pro-0813,
 # 旧名 deepseek-v4-flash / -vision-exp 的请求由 V4.1-Flash 服务并按 Flash 价格计费
@@ -526,7 +528,7 @@ def build_snapshot(infos: list, per_host: dict, now: datetime, gw_aliases=None, 
         gap = "（%s 年节假日表缺，工作日一律按高峰计）" % "、".join(str(y) for y in sorted(holiday_gap)) if holiday_gap else ""
         clauses.append("DeepSeek 按回复时间分时段：北京时间工作日 9–12、14–18 点为高峰，其余（含周末、法定节假日）半价" + gap)
     if "kimi" in used:
-        clauses.append("Kimi K3 缓存写入量网关未回报，未单独计")
+        clauses.append("Kimi K3 系列缓存写入量网关未回报，未单独计")
     rules = "；".join(clauses)
     pricing = {
         "currency": "CNY",
