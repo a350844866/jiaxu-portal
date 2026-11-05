@@ -69,8 +69,11 @@ describe("parseQuotaFrame", () => {
       ["session", 46, FRAME.five_hour.resets_at],
       ["weekly_all", 32, FRAME.seven_day.resets_at],
     ])
-    // 坏条目(缺 kind)跳过, 剩余为空也回退合成
-    expect(okFrame({ limits: [{ percent: 5 }] }).limits).toHaveLength(2)
+    expect(q.limits_note).toBeNull()
+    // 坏条目(缺 kind)跳过, 剩余为空也回退合成 —— 但要明示"官方结构变了", 不能静默丢掉专属周池
+    const fallback = okFrame({ limits: [{ percent: 5 }] })
+    expect(fallback.limits).toHaveLength(2)
+    expect(fallback.limits_note).toContain("结构")
   })
 
   it("usd: null when DB unavailable or nothing parseable; 0 when the window simply has no rows", () => {
@@ -101,12 +104,33 @@ describe("parseQuotaFrame", () => {
     expect(q.stale).toBe(true)
   })
 
-  it("ok:true without both window utilizations is a corrupt frame, not an empty success", () => {
+  it("ok:true with no quota at all (no limits[], no window utilization) is a corrupt frame, not an empty success", () => {
     const q = parseQuotaFrame(JSON.stringify({ ts: FRAME.ts, ok: true }), NOW)
     expect(q.ok).toBe(false)
     if (q.ok) return
     expect(q.error).toContain("utilization")
-    expect(parseQuotaFrame(JSON.stringify({ ...FRAME, seven_day: { ...FRAME.seven_day, utilization: "41" } }), NOW).ok).toBe(false)
+    expect(
+      parseQuotaFrame(JSON.stringify({ ...FRAME, limits: undefined, five_hour: null, seven_day: { ...FRAME.seven_day, utilization: "41" } }), NOW).ok,
+    ).toBe(false)
+    expect(parseQuotaFrame(JSON.stringify({ ...FRAME, limits: [], five_hour: null, seven_day: null }), NOW).ok).toBe(false)
+  })
+
+  it("limits[] entries without any numeric percent don't make a frame valid (no row of '—' passing as success)", () => {
+    const bare = { ts: FRAME.ts, ok: true, five_hour: null, seven_day: null }
+    for (const percent of [null, undefined, "37"]) {
+      const q = parseQuotaFrame(JSON.stringify({ ...bare, limits: [{ kind: "weekly_all", percent }] }), NOW)
+      expect(q.ok).toBe(false)
+      if (q.ok) return
+      expect(q.error).toContain("utilization")
+    }
+    // 只要有一条带数值就成立, 其余无数值的条照常透传(显示 "—")
+    const q = okFrame({ limits: [{ kind: "weekly_all", percent: 37 }, { kind: "weekly_scoped", percent: null }] })
+    expect(q.limits.map((l) => l.percent)).toEqual([37, null])
+  })
+
+  it("old frame without limits[]: synthesizes only the windows the API actually returned", () => {
+    const q = okFrame({ limits: undefined, five_hour: null })
+    expect(q.limits.map((l) => [l.kind, l.percent])).toEqual([["weekly_all", 32]])
   })
 
   it("timestamps far in the future are rejected instead of being 'fresh forever'", () => {
@@ -157,12 +181,79 @@ describe("limits helpers", () => {
     expect(ageWithDrift(100, NOW, NOW + 90_000)).toBe(190)
     expect(ageWithDrift(100, NOW, NOW - 5000)).toBe(95)
     expect(officialWeeklyStartMs(q, NOW)).toBe(Date.parse("2026-08-30T03:00:00.516Z"))
-    // 没 limits 时用合成的 weekly_all(= seven_day.resets_at − 7d); 连 resets_at 也没有才退到
-    // 采样器算的 window_start; 窗口起点不在 (now-8d, now] 内则拒绝
+    // 没 limits 时用合成的 weekly_all(= seven_day.resets_at − 7d)
     expect(officialWeeklyStartMs(okFrame({ limits: undefined }), NOW)).toBe(Date.parse("2026-08-30T03:00:00.384Z"))
-    expect(officialWeeklyStartMs(okFrame({ limits: undefined, seven_day: { utilization: 32, resets_at: null, window_start: "2026-08-30T03:00:00Z" } }), NOW)).toBe(Date.parse("2026-08-30T03:00:00Z"))
-    expect(officialWeeklyStartMs(okFrame({ limits: undefined, seven_day: { utilization: 32, resets_at: null, window_start: "2026-01-01T00:00:00Z" } }), NOW)).toBeNull()
+    // weekly_all 条没给 resets_at 时退到采样器的 window_start —— 但只在 seven_day.resets_at 存在时可信:
+    // 采样器在 resets_at 为 null 时把 window_start 填成采样时刻(占位), 拿它当周锚"本周 $"会≈0
+    const noLimitReset = [{ ...FRAME.limits[1], resets_at: null }]
+    expect(officialWeeklyStartMs(okFrame({ limits: noLimitReset }), NOW)).toBe(Date.parse("2026-08-30T03:00:00Z"))
+    expect(officialWeeklyStartMs(okFrame({ limits: undefined, seven_day: { utilization: 32, resets_at: null, window_start: "2026-08-30T03:00:00Z" } }), NOW)).toBeNull()
+    // 窗口起点不在 (now-8d, now] 内则拒绝
+    expect(officialWeeklyStartMs(okFrame({ limits: undefined, seven_day: { utilization: 32, resets_at: "2026-01-08T03:00:00Z", window_start: "2026-01-01T03:00:00Z" } }), NOW)).toBeNull()
     expect(officialWeeklyStartMs(parseQuotaFrame("{nope", NOW), NOW)).toBeNull()
+  })
+})
+
+// 采样器真实一帧(2026-11-05 15:34 北京): 2026-10-31 19:04Z 起官方 five_hour=null、limits[] 无 session 条
+// (疑似 Max 20x 改名 Ultra 后取消 5h 限额, 二手报道), 只剩两条周池. 旧解析器把它当坏帧, 整块配额区降级成告警
+describe("Ultra frame without the 5h window (2026-10-31+)", () => {
+  const NOW2 = Date.parse("2026-11-05T07:36:00Z")
+  const ULTRA = {
+    ts: "2026-11-05T07:34:51+00:00",
+    ok: true,
+    five_hour: { utilization: null, resets_at: null, window_start: "2026-11-05T07:34:51+00:00" },
+    seven_day: { utilization: 37.0, resets_at: "2026-11-08T03:00:00.039504+00:00", window_start: "2026-11-01T03:00:00+00:00" },
+    limits: [
+      { kind: "weekly_all", group: "weekly", percent: 37, severity: "normal", resets_at: "2026-11-08T03:00:00.039504+00:00", is_active: true, scope: null },
+      { kind: "weekly_scoped", group: "weekly", percent: 0, severity: "normal", resets_at: "2026-11-08T03:00:00+00:00", is_active: false, scope: { model: { id: null, display_name: "Fable" }, surface: null } },
+    ],
+    usd_five_hour_by_model: null,
+    usd_seven_day_by_model: { "claude-opus-5-5": { usd: 662.9752 }, "claude-haiku-5-5": { usd: 0.0279 }, "claude-sonnet-5-5": { usd: 0.5578 } },
+  }
+  const parse = (over: Record<string, unknown> = {}) => {
+    const q = parseQuotaFrame(JSON.stringify({ ...ULTRA, ...over }), NOW2)
+    if (!q.ok) throw new Error(`expected ok, got ${q.error}`)
+    return q
+  }
+
+  it("renders the weekly limits instead of degrading the whole block", () => {
+    const q = parse()
+    expect(q.five_hour.utilization).toBeNull()
+    expect(q.five_hour.usd_since_start).toBeNull()
+    expect(sortLimits(q.limits).map((l) => [l.kind, l.percent, l.scope_model])).toEqual([
+      ["weekly_scoped", 0, "Fable"],
+      ["weekly_all", 37, null],
+    ])
+    expect(limitUsd(q.limits[0], q).usd).toBeCloseTo(663.5609, 4)
+    // Fable 池: 本周没用 Fable, 折算 $0 而不是 null
+    expect(limitUsd(q.limits[1], q).usd).toBe(0)
+    expect(officialWeeklyStartMs(q, NOW2)).toBe(Date.parse("2026-11-01T03:00:00.039Z"))
+  })
+
+  it("limits[] alone is enough even if the legacy seven_day view disappears too", () => {
+    const q = parse({ seven_day: null, usd_seven_day_by_model: null })
+    expect(q.limits.map((l) => l.kind)).toEqual(["weekly_all", "weekly_scoped"])
+    expect(q.limits_note).toBeNull()
+    expect(officialWeeklyStartMs(q, NOW2)).toBe(Date.parse("2026-11-01T03:00:00.039Z"))
+    expect(limitUsd(q.limits[0], q).usd).toBeNull()
+  })
+
+  it("limitUsd is unknown (not $0) when the window has no trustworthy anchor", () => {
+    // session 条还在但 five_hour 没给 resets_at: 采样器的 window_start 是占位, 它给的 $ 不对应真实窗口
+    const q = parse({
+      limits: [{ kind: "session", group: "session", percent: 12, resets_at: null }, ...ULTRA.limits],
+      usd_five_hour_by_model: {},
+    })
+    expect(limitUsd(q.limits[0], q)).toEqual({ usd: null, by_model: {} })
+  })
+
+  it("officialWeeklyStartMs ignores the sampler's placeholder window_start when seven_day has no resets_at", () => {
+    // 没有 weekly_all 条、seven_day 也为 null: 采样器给的 window_start = 采样时刻, 不能当周锚
+    const q = parse({
+      seven_day: { utilization: null, resets_at: null, window_start: ULTRA.ts },
+      limits: [ULTRA.limits[1]],
+    })
+    expect(officialWeeklyStartMs(q, NOW2)).toBeNull()
   })
 })
 

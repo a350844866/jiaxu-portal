@@ -172,17 +172,24 @@ function OfficialQuota({ quota, now, fetchedAt }: { quota: ClaudeQuota | undefin
   // 服务端算的 age 冻在最后一次成功拉取; 这里按本机时钟继续走, 轮询断了也不会一直显示"刚刚"
   const age = ageWithDrift(quota.age_seconds, fetchedAt, now)
   const stale = quota.stale || age * 1000 > QUOTA_STALE_MS
+  // 2026-10-31 起官方不再给 session 条(疑似 Ultra 取消 5h 限额); 明示是官方没给, 不是这边漏画.
+  // 放在标题紧后面: 副标题很长且 truncate, 放末尾手机上第一个被截掉
+  const noSession = !quota.limits.some((l) => l.kind === "session")
+  const subtitle = "与 /usage 同源 · 5min 采样 · 「折算 $」= 同窗 API 标价折算"
   return (
     <div className="border-t border-zinc-800/60 px-4 py-3">
       <div className="mb-2 flex items-center justify-between gap-2 text-xs">
-        <span className="min-w-0 truncate text-zinc-400">
-          Max 官方配额 <span className="text-zinc-600">· 与 /usage 同源 · 5min 采样 · 「折算 $」= 同窗 API 标价折算</span>
+        <span className="min-w-0 truncate text-zinc-400" title={noSession ? `官方未返回 5h 窗 · ${subtitle}` : subtitle}>
+          Max 官方配额
+          {noSession && <span className="text-zinc-500"> · 官方未返回 5h 窗</span>}
+          <span className="text-zinc-600"> · {subtitle}</span>
         </span>
         <span className={cn("flex-shrink-0", stale ? "text-amber-400" : "text-zinc-600")} title={`采样帧 ts(UTC): ${quota.sampled_at}`}>
           采样 {ageLabel(age)}
           {stale && " · 已陈旧"}
         </span>
       </div>
+      {quota.limits_note && <div className="mb-1.5 text-xs text-amber-400">{quota.limits_note}</div>}
       <div className="flex flex-col gap-1.5">
         {sortLimits(quota.limits).map((l) => (
           <QuotaBar key={`${l.kind}:${l.scope_model ?? ""}`} limit={l} quota={quota} now={now} />

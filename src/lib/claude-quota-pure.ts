@@ -45,10 +45,19 @@ export type ClaudeQuota =
       sampled_at: string
       age_seconds: number
       stale: boolean
+      /**
+       * 旧视图, ok:true **不保证** utilization 非 null(2026-10-31 起官方 five_hour 恒为 null);
+       * 要展示请走 limits. resets_at 为 null 时 window_start 是采样器填的占位(= 采样时刻), 不可当窗口起点
+       */
       five_hour: QuotaWindow
       seven_day: QuotaWindow
-      /** 官方完整配额清单; 帧里没有时由 five_hour/seven_day 合成两条, UI 只走这一条路 */
+      /**
+       * 官方完整配额清单(至少一条带数值); 帧里没有 / 解析不出时由 utilization 非 null 的旧窗口合成 1–2 条,
+       * UI 只走这一条路. 不保证有 session 条
+       */
       limits: QuotaLimit[]
+      /** 官方给了非空 limits[] 却一条都解析不出(结构变了)、退回旧窗口合成时的说明; 正常为 null */
+      limits_note: string | null
       /** 采样器查 MySQL 失败时的原因(此时 usd_* 为 null) */
       db_error: string | null
     }
@@ -121,7 +130,7 @@ function toWindow(w: RawWindow | null | undefined, usd: RawUsd): QuotaWindow {
   }
 }
 
-function toLimits(raw: unknown, fiveHour: QuotaWindow, sevenDay: QuotaWindow): QuotaLimit[] {
+function parseRawLimits(raw: unknown): QuotaLimit[] {
   const out: QuotaLimit[] = []
   if (Array.isArray(raw)) {
     for (const l of raw as RawLimit[]) {
@@ -138,12 +147,19 @@ function toLimits(raw: unknown, fiveHour: QuotaWindow, sevenDay: QuotaWindow): Q
       })
     }
   }
-  if (out.length > 0) return out
-  // 老帧 / 官方没给 limits: 用两个窗口合成, 让 UI 只维护一条渲染路径
-  return [
-    { kind: "session", group: "session", percent: fiveHour.utilization, severity: null, resets_at: fiveHour.resets_at, is_active: false, scope_model: null },
-    { kind: "weekly_all", group: "weekly", percent: sevenDay.utilization, severity: null, resets_at: sevenDay.resets_at, is_active: false, scope_model: null },
-  ]
+  return out
+}
+
+/** 老帧 / 官方没给 limits: 用窗口合成, 让 UI 只维护一条渲染路径; utilization 为 null 的窗口不合成 */
+function synthesizeLimits(fiveHour: QuotaWindow, sevenDay: QuotaWindow): QuotaLimit[] {
+  const out: QuotaLimit[] = []
+  if (fiveHour.utilization !== null) {
+    out.push({ kind: "session", group: "session", percent: fiveHour.utilization, severity: null, resets_at: fiveHour.resets_at, is_active: false, scope_model: null })
+  }
+  if (sevenDay.utilization !== null) {
+    out.push({ kind: "weekly_all", group: "weekly", percent: sevenDay.utilization, severity: null, resets_at: sevenDay.resets_at, is_active: false, scope_model: null })
+  }
+  return out
 }
 
 export function parseQuotaFrame(raw: string, nowMs: number): ClaudeQuota {
@@ -175,9 +191,20 @@ export function parseQuotaFrame(raw: string, nowMs: number): ClaudeQuota {
   }
   const fiveHour = toWindow(frame.five_hour, frame.usd_five_hour_by_model)
   const sevenDay = toWindow(frame.seven_day, frame.usd_seven_day_by_model)
-  if (fiveHour.utilization === null || sevenDay.utilization === null) {
-    // ok:true 但没数 = 采样器写坏了, 不能当"成功且空"渲染一排 "—"
-    return { ok: false, error: "配额帧缺 five_hour/seven_day utilization", sampled_at: sampledAt, age_seconds: age, stale: true }
+  // 以 limits[] 为准, five_hour/seven_day 只是旧视图: 2026-10-31 19:04Z 起官方 five_hour 恒为 null、
+  // limits[] 里也没有 session 条(疑似 Max 20x 改名 Ultra 后取消 5h 限额, 二手报道), 不能因此把周池几条一起藏掉
+  const parsed = parseRawLimits(frame.limits)
+  const rawNonEmpty = Array.isArray(frame.limits) && frame.limits.length > 0
+  const limits = parsed.length > 0 ? parsed : synthesizeLimits(fiveHour, sevenDay)
+  if (!limits.some((l) => l.percent !== null)) {
+    // ok:true 但没有一条带数值的配额 = 采样器写坏了 / 官方格式变了, 不能当"成功且空"渲染一排 "—"
+    return {
+      ok: false,
+      error: "配额帧没有可用配额(limits[] 无数值且 five_hour/seven_day 无 utilization)",
+      sampled_at: sampledAt,
+      age_seconds: age,
+      stale: true,
+    }
   }
   return {
     ok: true,
@@ -186,7 +213,8 @@ export function parseQuotaFrame(raw: string, nowMs: number): ClaudeQuota {
     stale: age * 1000 > QUOTA_STALE_MS,
     five_hour: fiveHour,
     seven_day: sevenDay,
-    limits: toLimits(frame.limits, fiveHour, sevenDay),
+    limits,
+    limits_note: rawNonEmpty && parsed.length === 0 ? "官方 limits[] 结构无法解析, 已退回旧字段(可能漏掉专属周池)" : null,
     db_error: str(frame?.db_error),
   }
 }
@@ -211,7 +239,8 @@ export function limitLabel(l: QuotaLimit): string {
  */
 export function limitUsd(l: QuotaLimit, q: Extract<ClaudeQuota, { ok: true }>): { usd: number | null; by_model: Record<string, number> } {
   const w = l.group === "session" || l.kind === "session" ? q.five_hour : q.seven_day
-  if (w.usd_since_start === null) return { usd: null, by_model: {} }
+  // 窗口没有 resets_at = 采样器没有可信的窗口起点, 它给的 $ 不对应任何真实窗口
+  if (w.usd_since_start === null || w.resets_at === null) return { usd: null, by_model: {} }
   if (l.kind !== "weekly_scoped") return { usd: w.usd_since_start, by_model: w.usd_by_model }
   if (!l.scope_model) return { usd: null, by_model: {} }
   const needle = l.scope_model.toLowerCase()
@@ -239,7 +268,9 @@ export function officialWeeklyStartMs(q: ClaudeQuota, nowMs: number): number | n
   if (!q.ok) return null
   const weekly = q.limits.find((l) => l.kind === "weekly_all")
   const fromLimit = parseIsoMs(weekly?.resets_at)
-  const start = fromLimit !== null ? fromLimit - 7 * 24 * 3600 * 1000 : parseIsoMs(q.seven_day.window_start)
+  // 采样器只在 resets_at 存在时才算真的 window_start, 否则填采样时刻(= 假起点), 不能拿来当周锚
+  const fromWindow = q.seven_day.resets_at !== null ? parseIsoMs(q.seven_day.window_start) : null
+  const start = fromLimit !== null ? fromLimit - 7 * 24 * 3600 * 1000 : fromWindow
   if (start === null) return null
   if (start > nowMs || start < nowMs - 8 * 24 * 3600 * 1000) return null
   return start
