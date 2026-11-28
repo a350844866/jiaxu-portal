@@ -1,3 +1,5 @@
+import { getInsecureDispatcher } from "@/lib/insecure-tls"
+
 export const dynamic = "force-dynamic"
 
 const NACOS_BACKEND = process.env.NACOS_BACKEND_URL || ""
@@ -36,20 +38,14 @@ async function proxyToNacos(request: Request): Promise<Response> {
     init.duplex = "half"
   }
 
-  // Skip TLS verification for self-signed certs
-  const prevTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED
-  process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
-
-  let res: Response
-  try {
-    res = await fetch(targetUrl, init)
-  } finally {
-    if (prevTls === undefined) {
-      delete process.env.NODE_TLS_REJECT_UNAUTHORIZED
-    } else {
-      process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTls
-    }
+  // Skip TLS verification for self-signed certs — per request via dispatcher,
+  // never via process.env.NODE_TLS_REJECT_UNAUTHORIZED (process-wide + racy)
+  if (targetUrl.startsWith("https")) {
+    // @ts-expect-error dispatcher is an undici extension of RequestInit
+    init.dispatcher = await getInsecureDispatcher()
   }
+
+  const res = await fetch(targetUrl, init)
 
   const responseHeaders = new Headers()
   for (const [key, value] of res.headers.entries()) {
