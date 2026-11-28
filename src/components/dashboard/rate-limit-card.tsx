@@ -15,6 +15,16 @@ import {
   type ClaudeQuota,
   type QuotaLimit,
 } from "@/lib/claude-quota-pure"
+import {
+  agyBucketView,
+  agyGroupLabel,
+  agyWindowLabel,
+  fmtAgyUsed,
+  sortAgyBuckets,
+  AGY_STALE_MS,
+  type AgyBucket,
+  type AgyQuota,
+} from "@/lib/agy-quota-pure"
 
 type Provider = "claude" | "codex"
 
@@ -45,6 +55,8 @@ interface RateLimitData {
   groups: ProductGroup[]
   /** Max 官方配额帧(宿主 5min 采样); 缺失/陈旧由 ok/stale 如实带出 */
   claude_quota?: ClaudeQuota
+  /** Antigravity(agy) 官方额度帧(宿主 10min 采样); 缺失/陈旧/最近一次失败由 ok/stale/last_error 如实带出 */
+  agy_quota?: AgyQuota
 }
 
 const MODEL_META: Record<string, { name: string; icon: typeof Zap; tone: string }> = {
@@ -194,6 +206,97 @@ function OfficialQuota({ quota, now, fetchedAt }: { quota: ClaudeQuota | undefin
         {sortLimits(quota.limits).map((l) => (
           <QuotaBar key={`${l.kind}:${l.scope_model ?? ""}`} limit={l} quota={quota} now={now} />
         ))}
+      </div>
+    </div>
+  )
+}
+
+function AgyQuotaBar({ bucket, group, now }: { bucket: AgyBucket; group: string; now: number }) {
+  const label = agyWindowLabel(bucket)
+  const v = agyBucketView(bucket, now)
+  return (
+    <div className="flex items-center gap-2 text-xs sm:gap-3">
+      <span className="w-24 flex-shrink-0 truncate text-zinc-300" title={`官方面板: ${bucket.label}`}>
+        {label}
+      </span>
+      <div
+        className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-zinc-800"
+        role="progressbar"
+        aria-label={`Antigravity ${group} ${label} 官方额度已用`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={v.used ?? undefined}
+        aria-valuetext={v.used === null ? "未知" : fmtAgyUsed(v.used)}
+      >
+        <div className={cn("h-full rounded-full", utilizationTone(v.used))} style={{ width: `${v.used ?? 0}%` }} />
+      </div>
+      <span
+        className="w-10 flex-shrink-0 text-right font-mono tabular-nums text-zinc-100"
+        title={bucket.remaining_pct === null ? undefined : `官方面板: 剩余 ${bucket.remaining_pct}%`}
+      >
+        {fmtAgyUsed(v.used)}
+      </span>
+      <span
+        className={cn("flex-shrink-0 whitespace-nowrap text-right tabular-nums", v.tone === "bad" ? "text-red-400" : "text-zinc-500")}
+        title={[bucket.status_text, bucket.resets_at && `推算重置时刻(UTC, ±1 分钟): ${bucket.resets_at}`].filter(Boolean).join(" · ") || undefined}
+      >
+        {v.status}
+        {v.detail && <span className="hidden text-zinc-600 sm:inline"> · {v.detail}</span>}
+      </span>
+    </div>
+  )
+}
+
+/**
+ * Antigravity CLI(agy)官方额度, 与 agy `/usage` 面板同源. 每个模型组各有 5 小时窗 + 周额度;
+ * 官方给的是剩余 %, 这里与上面 Claude 的条统一成「已用 %」. agy 的 token 流水没进 MySQL, 所以这一栏只有额度.
+ */
+function AgySection({ quota, now, fetchedAt }: { quota: AgyQuota | undefined; now: number; fetchedAt: number }) {
+  if (!quota || now === 0 || fetchedAt === 0) return null
+  const age = quota.age_seconds === null ? null : ageWithDrift(quota.age_seconds, fetchedAt, now)
+  const stale = quota.stale || (age !== null && age * 1000 > AGY_STALE_MS)
+  const subtitle = "与 agy /usage 同源 · 10min 采样 · 已用 % = 100 − 官方剩余"
+  return (
+    <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50">
+      <div className="flex items-center justify-between gap-2 px-4 py-3 text-xs">
+        <span className="min-w-0 truncate text-zinc-600" title={subtitle}>
+          <span className="text-sm font-semibold text-sky-400">Antigravity</span>
+          {quota.ok && quota.plan && <span className="text-zinc-400"> · {quota.plan}</span>}
+          {" · "}{subtitle}
+        </span>
+        {age !== null && (
+          <span
+            className={cn("flex-shrink-0", stale ? "text-amber-400" : "text-zinc-600")}
+            title={quota.sampled_at ? `采样帧 ts(UTC): ${quota.sampled_at}` : undefined}
+          >
+            采样 {ageLabel(age)}
+            {stale && " · 已陈旧"}
+          </span>
+        )}
+      </div>
+      <div className="border-t border-zinc-800/60 px-4 py-3">
+        {!quota.ok ? (
+          <div className="text-xs text-amber-400">Antigravity 官方额度不可用: {quota.error}</div>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {quota.last_error && (
+              <div className="text-xs text-amber-400">最近一次采样失败，下面是上次成功的数: {quota.last_error}</div>
+            )}
+            {quota.groups.map((g, gi) => (
+              <div key={`${g.name}:${gi}`}>
+                <div className="mb-1.5 flex items-baseline gap-2 text-xs">
+                  <span className="flex-shrink-0 text-zinc-300">{agyGroupLabel(g.name)}</span>
+                  {g.models && <span className="min-w-0 truncate text-zinc-600" title={g.models}>{g.models}</span>}
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  {sortAgyBuckets(g.buckets).map((b, i) => (
+                    <AgyQuotaBar key={`${b.window}:${b.label}:${i}`} bucket={b} group={agyGroupLabel(g.name)} now={now} />
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   )
@@ -357,6 +460,7 @@ export function RateLimitCard() {
             fetchedAt={fetchedAt}
           />
         ))}
+        <AgySection quota={data?.agy_quota} now={now} fetchedAt={fetchedAt} />
       </div>
     </section>
   )
