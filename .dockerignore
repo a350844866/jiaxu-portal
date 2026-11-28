@@ -13,3 +13,7 @@ docker-compose.yml
 # macOS junk
 ._*
 .DS_Store
+
+# 运行期数据（认证配置、surge 规则等）只走挂载，不进构建上下文：
+# 不排除的话 COPY . . 会把 data/auth/config.json 带进镜像（Next 的 standalone 追踪会把 ./data 一起拷进 /app/data）
+data
