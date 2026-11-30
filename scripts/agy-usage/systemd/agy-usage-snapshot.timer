@@ -1,0 +1,11 @@
+[Unit]
+Description=Aggregate Antigravity (agy) token usage every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=agy-usage-snapshot.service
+
+[Install]
+WantedBy=timers.target

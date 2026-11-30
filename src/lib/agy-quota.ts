@@ -25,22 +25,25 @@ function codedError(code: string): Error {
   return Object.assign(new Error(code), { code })
 }
 
-/** O_NOFOLLOW 打开(符号链接 → ELOOP), 同一句柄上验「普通文件 + 不超限」, 最多读 上限+1 字节 */
-async function readFrame(file: string): Promise<string> {
+/**
+ * O_NOFOLLOW 打开(符号链接 → ELOOP), 同一句柄上验「普通文件 + 不超限」, 最多读 上限+1 字节.
+ * agy/ 目录里的其它帧(agy-usage.json)也走这里, 只是上限不同.
+ */
+export async function readFrame(file: string, maxBytes: number = AGY_MAX_BYTES): Promise<string> {
   // O_NONBLOCK: 万一那里是个 FIFO, open 不会挂住等写端
   const fh = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const st = await fh.stat()
     if (!st.isFile()) throw codedError("NOT_FILE")
-    if (st.size > AGY_MAX_BYTES) throw codedError("TOO_LARGE")
-    const buf = Buffer.alloc(AGY_MAX_BYTES + 1)
+    if (st.size > maxBytes) throw codedError("TOO_LARGE")
+    const buf = Buffer.alloc(maxBytes + 1)
     let off = 0
     while (off < buf.length) {
       const { bytesRead } = await fh.read(buf, off, buf.length - off, off)
       if (bytesRead === 0) break
       off += bytesRead
     }
-    if (off > AGY_MAX_BYTES) throw codedError("TOO_LARGE")
+    if (off > maxBytes) throw codedError("TOO_LARGE")
     return buf.toString("utf8", 0, off)
   } finally {
     await fh.close()

@@ -1,0 +1,16 @@
+[Unit]
+Description=Aggregate Antigravity (agy) token usage for jiaxu-portal
+After=network-online.target
+
+[Service]
+Type=oneshot
+# jiaxu: 本机 agy 会话库在 jiaxu 家目录; 账本 /data/claude-usage/agy-usage/ledger 与发布目录
+# /data/portal-state/agy 都归 jiaxu, 全程不经 root(同 agy-quota-sample)
+User=jiaxu
+ExecStart=/usr/bin/python3 -I /data/claude-usage/agy-usage/agy_usage_aggregate.py
+TimeoutStartSec=120
+Nice=10
+IOSchedulingClass=idle
+# 最坏情况要解析几份几十 MB 的帧和账本; 家服 earlyoom 不可靠(见 vault 家服守则), 自己限住
+MemoryMax=512M
+MemorySwapMax=0

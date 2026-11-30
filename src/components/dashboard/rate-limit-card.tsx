@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { Gauge, Zap, Sparkles, Cpu, Bot, ChevronDown } from "lucide-react"
 import { cn } from "@/lib/utils"
 import {
@@ -25,6 +25,18 @@ import {
   type AgyBucket,
   type AgyQuota,
 } from "@/lib/agy-quota-pure"
+import {
+  compareRows,
+  fmtTok,
+  quotaWindowUsage,
+  rolledWindows,
+  tokensTitle,
+  AGY_USAGE_STALE_MS,
+  type AgyCompareRow,
+  type AgyTokens,
+  type AgyUsage,
+  type AgyWindowKey,
+} from "@/lib/agy-usage-pure"
 
 type Provider = "claude" | "codex"
 
@@ -57,6 +69,8 @@ interface RateLimitData {
   claude_quota?: ClaudeQuota
   /** Antigravity(agy) 官方额度帧(宿主 10min 采样); 缺失/陈旧/最近一次失败由 ok/stale/last_error 如实带出 */
   agy_quota?: AgyQuota
+  /** Antigravity(agy) token 用量快照(宿主 5min 合并家服 / MBP / 电竞房); 缺失/陈旧由 ok/stale 带出 */
+  agy_usage?: AgyUsage
 }
 
 const MODEL_META: Record<string, { name: string; icon: typeof Zap; tone: string }> = {
@@ -211,9 +225,11 @@ function OfficialQuota({ quota, now, fetchedAt }: { quota: ClaudeQuota | undefin
   )
 }
 
-function AgyQuotaBar({ bucket, group, now }: { bucket: AgyBucket; group: string; now: number }) {
+function AgyQuotaBar({ bucket, group, now, used }: { bucket: AgyBucket; group: string; now: number; used: AgyTokens | null }) {
   const label = agyWindowLabel(bucket)
   const v = agyBucketView(bucket, now)
+  // 窗口已翻转而下一帧未到: 窗内 token 也是上一个窗口的, 不画
+  const windowTokens = isRolledOver(bucket.resets_at, now) ? null : used
   return (
     <div className="flex items-center gap-2 text-xs sm:gap-3">
       <span className="w-24 flex-shrink-0 truncate text-zinc-300" title={`官方面板: ${bucket.label}`}>
@@ -243,15 +259,187 @@ function AgyQuotaBar({ bucket, group, now }: { bucket: AgyBucket; group: string;
         {v.status}
         {v.detail && <span className="hidden text-zinc-600 sm:inline"> · {v.detail}</span>}
       </span>
+      <span
+        className="hidden w-24 flex-shrink-0 whitespace-nowrap text-right font-mono tabular-nums text-zinc-500 sm:inline"
+        title={windowTokens ? `本窗口内三台机器合计(窗口起点由重置时刻反推, 估算): ${tokensTitle(windowTokens)}` : undefined}
+      >
+        {windowTokens ? `窗内 ≈${fmtTok(windowTokens.total)}` : ""}
+      </span>
+    </div>
+  )
+}
+
+const AGY_WINDOWS: { key: AgyWindowKey; label: string }[] = [
+  { key: "today", label: "今日" },
+  { key: "d7", label: "近 7 天" },
+  { key: "month", label: "本月" },
+]
+
+function TokCell({ t, className }: { t: AgyTokens | null; className?: string }) {
+  return (
+    <td className={cn("py-0.5 pl-2 text-right font-mono tabular-nums", t ? "text-zinc-300" : "text-zinc-700", className)} title={t ? tokensTitle(t) : undefined}>
+      {t ? fmtTok(t.total) : "—"}
+    </td>
+  )
+}
+
+function BreakdownTable({ title, rows, note }: { title: string; rows: AgyCompareRow[]; note?: (name: string) => ReactNode }) {
+  if (rows.length === 0) return null
+  return (
+    <table className="w-full table-fixed text-xs">
+      <thead>
+        <tr className="text-zinc-600">
+          <th className="py-0.5 text-left font-normal">{title}</th>
+          {AGY_WINDOWS.map((w) => (
+            <th key={w.key} className="w-16 py-0.5 pl-2 text-right font-normal sm:w-20">{w.label}</th>
+          ))}
+          <th className="hidden w-20 py-0.5 pl-2 text-right font-normal sm:table-cell" title="本月输出(含思考)">本月输出</th>
+          <th className="hidden w-16 py-0.5 pl-2 text-right font-normal sm:table-cell" title="本月生成次数">本月次数</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r) => (
+          // 合并行单独成键, 与同名真实项目不撞(同 compareRows)
+          <tr key={(r.rest ? "rest\u0000" : "row\u0000") + r.name} className="border-t border-zinc-800/40">
+            <td className={cn("truncate py-0.5", r.rest ? "text-zinc-500" : "text-zinc-300")} title={r.name}>
+              {r.name}
+              {note?.(r.name)}
+            </td>
+            <TokCell t={r.today} />
+            <TokCell t={r.d7} />
+            <TokCell t={r.month} />
+            <td className="hidden py-0.5 pl-2 text-right font-mono tabular-nums text-zinc-400 sm:table-cell">
+              {r.month ? fmtTok(r.month.output) : "—"}
+            </td>
+            <td className="hidden py-0.5 pl-2 text-right font-mono tabular-nums text-zinc-400 sm:table-cell">
+              {r.month ? r.month.gens : "—"}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )
+}
+
+/**
+ * Antigravity token 用量(三台机器从 agy 会话库本地抽、家服合并). 与上面的额度条是两套口径:
+ * 额度条 = 官方 /usage 面板的剩余 %; 这里 = 会话库里逐次生成记下的 token 数.
+ */
+function AgyUsageBlock({ usage, now, fetchedAt }: { usage: AgyUsage | undefined; now: number; fetchedAt: number }) {
+  if (!usage || now === 0 || fetchedAt === 0) return null
+  if (!usage.ok) {
+    return <div className="border-t border-zinc-800/60 px-4 py-2 text-xs text-amber-400">Antigravity token 用量不可用: {usage.error}</div>
+  }
+  const age = ageWithDrift(usage.age_seconds, fetchedAt, now)
+  const stale = usage.stale || age * 1000 > AGY_USAGE_STALE_MS
+  // 快照是北京昨天(上个月)出的、新的还没到: 「今日」「本月」是过去的数, 总览和明细一起置空
+  const rolled = rolledWindows(usage, now)
+  const hostRows = compareRows(usage.windows, "by_host", rolled)
+  const byHost = new Map(hostRows.map((r) => [r.name, r]))
+  const machineRows: AgyCompareRow[] = usage.hosts.map(
+    (h) => byHost.get(h.host) ?? { name: h.host, rest: false, today: null, d7: null, month: null },
+  )
+  for (const r of hostRows) if (!usage.hosts.some((h) => h.host === r.name)) machineRows.push(r)
+  const hostInfo = new Map(usage.hosts.map((h) => [h.host, h]))
+  const unsynced = usage.hosts.filter((h) => !h.ok || h.stale)
+  // 抽取疑似失效(有生成却大半抽不出): 数字会停住不动, 琥珀色喊出来
+  const suspect = usage.hosts.filter((h) => h.ok && h.extract_suspect)
+  // 同步正常但这一帧有库没读成 / 有记录被拒: 不算故障(旧记录照常计入), 灰字提一句
+  const partial = usage.hosts.filter((h) => h.ok && !h.stale && !h.extract_suspect && (h.db_errors > 0 || h.invalid_records > 0))
+  const subtitle = "家服 + MBP + 电竞房合计 · 读 agy 会话库 · 5min 汇总"
+  return (
+    <div className="border-t border-zinc-800/60 px-4 py-3">
+      <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+        <span className="min-w-0 truncate text-zinc-400" title={subtitle}>
+          Token 用量<span className="text-zinc-600"> · {subtitle}</span>
+        </span>
+        <span className={cn("flex-shrink-0", stale ? "text-amber-400" : "text-zinc-600")} title={`快照 ts(UTC): ${usage.generated_at}`}>
+          汇总 {ageLabel(age)}
+          {stale && " · 已陈旧"}
+        </span>
+      </div>
+      <div className="grid grid-cols-3 gap-2">
+        {AGY_WINDOWS.map(({ key, label }) => {
+          const t = usage.windows[key].totals
+          const isRolled = rolled[key]
+          return (
+            <div key={key} className="rounded-lg border border-zinc-800 bg-zinc-950/40 px-3 py-2" title={isRolled ? undefined : tokensTitle(t)}>
+              <div className="text-xs text-zinc-500">{label}</div>
+              <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-zinc-100">{isRolled ? "—" : fmtTok(t.total)}</div>
+              <div className="truncate text-[11px] text-zinc-600">
+                {isRolled ? `已${key === "today" ? "翻日" : "跨月"} · 等下次汇总` : (
+                  <>
+                    {t.gens} 次<span className="hidden sm:inline"> · {t.convs} 会话</span>
+                  </>
+                )}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+      {unsynced.length > 0 && (
+        <div className="mt-2 text-xs">
+          {unsynced.map((h) => (
+            // 帧能读、只是有段时间没推(MBP 下班断网是常态)用灰色; 帧缺失 / 坏了才用琥珀色
+            <div key={h.host} className={h.ok ? "text-zinc-500" : "text-amber-400"}>
+              {/* 机器的 age 是相对快照生成时刻的, 先加上快照自己的年龄, 再按本机时钟往前走 */}
+              {h.label}: {h.ok ? `${ageLabel(ageWithDrift((h.age_seconds ?? 0) + usage.age_seconds, fetchedAt, now))}同步，之后未同步` : h.error ?? "未同步"}
+              {h.ledger_gens > 0 && <span className="text-zinc-600">（已收到的 {h.ledger_gens} 次照常计入）</span>}
+            </div>
+          ))}
+        </div>
+      )}
+      {suspect.length > 0 && (
+        <div className="mt-1 text-xs text-amber-400">
+          {suspect.map((h) => (
+            <div key={h.host}>
+              {h.label}: 最近一次库里有 {h.frame_gens} 次生成，只抽到 {h.frame_records} 条用量——可能 agy 升级改了存储结构，这台的数字会停住
+            </div>
+          ))}
+        </div>
+      )}
+      {partial.length > 0 && (
+        <div className="mt-1 text-xs text-zinc-500">
+          {partial.map((h) => (
+            <div key={h.host}>
+              {h.label}:
+              {h.db_errors > 0 && ` 最近一次有 ${h.db_errors} 个会话库没读成`}
+              {h.invalid_records > 0 && ` ${h.invalid_records} 条记录不合格已丢弃`}
+              <span className="text-zinc-600">（之前读到的照常计入）</span>
+            </div>
+          ))}
+        </div>
+      )}
+      <details className="mt-2">
+        <summary className="cursor-pointer select-none text-xs text-zinc-500 hover:text-zinc-300">按模型 / 机器 / 项目</summary>
+        <div className="mt-2 flex flex-col gap-3">
+          <BreakdownTable title="模型" rows={compareRows(usage.windows, "by_model", rolled)} />
+          <BreakdownTable
+            title="机器"
+            rows={machineRows}
+            note={(name) => {
+              const h = hostInfo.get(name)
+              return h && h.label !== name ? <span className="text-zinc-600"> {h.label}</span> : null
+            }}
+          />
+          <BreakdownTable title="项目（工作目录）" rows={compareRows(usage.windows, "by_project", rolled)} />
+          <p className="text-[11px] leading-relaxed text-zinc-600">
+            一次 = 模型的一轮回复（agy 一次调用里每轮各算一次）；token = 输入 + 缓存命中 + 缓存写入 + 输出（含思考），悬停看分量。
+            日 / 月按北京时间，近 7 天 = 往回 168 小时。「窗内」= 该组额度窗口内三台合计，窗口起点由官方重置时刻反推，是估算。
+            {usage.first_ts && <> 最早一条记录 {usage.first_ts.slice(0, 10)}。</>}
+          </p>
+        </div>
+      </details>
     </div>
   )
 }
 
 /**
  * Antigravity CLI(agy)官方额度, 与 agy `/usage` 面板同源. 每个模型组各有 5 小时窗 + 周额度;
- * 官方给的是剩余 %, 这里与上面 Claude 的条统一成「已用 %」. agy 的 token 流水没进 MySQL, 所以这一栏只有额度.
+ * 官方给的是剩余 %, 这里与上面 Claude 的条统一成「已用 %」. 下面接 token 用量(会话库抽取, 不进 MySQL),
+ * 额度条右侧的「窗内」是该窗口内的 token.
  */
-function AgySection({ quota, now, fetchedAt }: { quota: AgyQuota | undefined; now: number; fetchedAt: number }) {
+function AgySection({ quota, usage, now, fetchedAt }: { quota: AgyQuota | undefined; usage: AgyUsage | undefined; now: number; fetchedAt: number }) {
   if (!quota || now === 0 || fetchedAt === 0) return null
   const age = quota.age_seconds === null ? null : ageWithDrift(quota.age_seconds, fetchedAt, now)
   const stale = quota.stale || (age !== null && age * 1000 > AGY_STALE_MS)
@@ -290,7 +478,13 @@ function AgySection({ quota, now, fetchedAt }: { quota: AgyQuota | undefined; no
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {sortAgyBuckets(g.buckets).map((b, i) => (
-                    <AgyQuotaBar key={`${b.window}:${b.label}:${i}`} bucket={b} group={agyGroupLabel(g.name)} now={now} />
+                    <AgyQuotaBar
+                      key={`${b.window}:${b.label}:${i}`}
+                      bucket={b}
+                      group={agyGroupLabel(g.name)}
+                      now={now}
+                      used={quotaWindowUsage(usage, g.name, b.window, b.resets_at)}
+                    />
                   ))}
                 </div>
               </div>
@@ -298,6 +492,7 @@ function AgySection({ quota, now, fetchedAt }: { quota: AgyQuota | undefined; no
           </div>
         )}
       </div>
+      <AgyUsageBlock usage={usage} now={now} fetchedAt={fetchedAt} />
     </div>
   )
 }
@@ -460,7 +655,7 @@ export function RateLimitCard() {
             fetchedAt={fetchedAt}
           />
         ))}
-        <AgySection quota={data?.agy_quota} now={now} fetchedAt={fetchedAt} />
+        <AgySection quota={data?.agy_quota} usage={data?.agy_usage} now={now} fetchedAt={fetchedAt} />
       </div>
     </section>
   )
