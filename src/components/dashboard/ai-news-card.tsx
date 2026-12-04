@@ -6,6 +6,7 @@ import {
   orderSections,
   sectionMeta,
   totalItems,
+  AIHOT_SITE,
   type AihotItem,
 } from "@/lib/ai-news-reader"
 
@@ -62,11 +63,11 @@ export async function AINewsCard() {
             {daily.date} · {total} 条
           </span>
           <a
-            href="https://aihot.virxact.com/"
+            href={AIHOT_SITE}
             target="_blank"
             rel="noopener noreferrer"
             className="text-[10px] text-zinc-600 hover:text-zinc-400"
-            title="数据源:数字生命卡兹克 aihot.virxact.com"
+            title="数据源:数字生命卡兹克 aihot.news"
           >
             aihot ↗
           </a>
@@ -89,7 +90,7 @@ export async function AINewsCard() {
       </header>
 
       {sections.length === 0 ? (
-        <div className="mt-3 text-sm text-zinc-500">今日暂无 events</div>
+        <div className="mt-3 text-sm text-zinc-500">{daily.lead?.title || "今日暂无 events"}</div>
       ) : (
         <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {sections.map((sec) => {

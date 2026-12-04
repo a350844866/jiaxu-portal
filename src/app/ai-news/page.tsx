@@ -7,6 +7,7 @@ import {
   orderSections,
   sectionMeta,
   totalItems,
+  AIHOT_SITE,
 } from "@/lib/ai-news-reader"
 
 export const revalidate = 600
@@ -28,7 +29,7 @@ export default async function AINewsPage() {
           <Newspaper className="h-4 w-4" /> AI 早报
         </h1>
         <a
-          href="https://aihot.virxact.com/"
+          href={AIHOT_SITE}
           target="_blank"
           rel="noopener noreferrer"
           className="text-xs text-zinc-500 hover:text-zinc-300"
@@ -50,7 +51,7 @@ export default async function AINewsPage() {
               .map((d) => (
                 <li key={d.date}>
                   <a
-                    href={`https://aihot.virxact.com/d/${d.date}`}
+                    href={d.aihotUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="flex items-center gap-2 rounded p-1.5 hover:bg-zinc-900/40"
