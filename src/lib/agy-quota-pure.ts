@@ -211,7 +211,13 @@ export function agyBucketView(b: AgyBucket, nowMs: number): AgyBucketView {
   if (b.status === "exhausted" || b.remaining_pct === 0) {
     return { used, status: reset ? `已用尽 · ${reset}` : "已用尽", detail: clock, tone: "bad" }
   }
-  if (b.status === "disabled") return { used, status: "已停用", detail: null, tone: "muted" }
+  if (b.status === "disabled") {
+    // agy 1.5.25: 周额度用尽时同组 5 小时窗写 "Disabled: You have hit your weekly limit, the 5-hour limit does not
+    // currently apply…", 不画进度条. 这时说清原因, 免得「已停用」被读成模型 / 账号被停了; 原文在 title 里
+    return /weekly limit/i.test(b.status_text ?? "")
+      ? { used, status: "暂不计", detail: "周额度已用尽", tone: "muted" }
+      : { used, status: "已停用", detail: null, tone: "muted" }
+  }
   if (reset) return { used, status: reset, detail: clock, tone: "normal" }
   // 官方 "Quota available": 这个窗口还没开始计时(窗口内没用过)
   if (b.status === "available") return { used, status: "未使用", detail: null, tone: "muted" }

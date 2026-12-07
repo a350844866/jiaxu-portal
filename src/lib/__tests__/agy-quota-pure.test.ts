@@ -207,6 +207,8 @@ describe("agyBucketView", () => {
     })
     expect(agyBucketView(bucket({ remaining_pct: 0, status: "exhausted", resets_at: null }), NOW)).toMatchObject({ status: "已用尽", tone: "bad" })
     expect(agyBucketView(bucket({ remaining_pct: null, status: "disabled", resets_at: null }), NOW)).toEqual({ used: null, status: "已停用", detail: null, tone: "muted" })
+    const weeklyHit = "Disabled: You have hit your weekly limit, the 5-hour limit does not currently apply. Your weekly limit will fully refresh in 4 days, 22 hours."
+    expect(agyBucketView(bucket({ window: "5h", remaining_pct: null, status: "disabled", status_text: weeklyHit, resets_at: null }), NOW)).toEqual({ used: null, status: "暂不计", detail: "周额度已用尽", tone: "muted" })
     expect(agyBucketView(bucket({ status: "unknown", status_text: "Something new", resets_at: null }), NOW)).toMatchObject({ status: "Something new" })
     expect(agyBucketView(bucket({ status: "unknown", status_text: null, resets_at: null }), NOW)).toMatchObject({ status: "—" })
   })
