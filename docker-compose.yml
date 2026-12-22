@@ -75,6 +75,10 @@ services:
       # 战线显示名：portal 页面可编辑的唯一权威源（**rw**，其余 claude-usage 数据仍只读）
       # 只挂这一个子目录，不挂整个 /data/claude-usage —— 页面没有理由能写会话数据或 watcher.env
       - /data/claude-usage/portal-editable:/data/ws-names
+      # 定时任务引擎：只有 config 目录可写（一个 engines.json）；任务清单和运行记录只读
+      - /data/agent-engine/config:/data/agent-engine-config
+      - /data/agent-engine/state:/data/agent-engine-state:ro
+      - /programHost/ops/agent-engine/catalog:/data/agent-engine-catalog:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
       # qB 健康检查走 LAN .67 直连(2.5G):域名保证证书 CN 匹配 + 过 qB HostHeaderValidation

@@ -7,6 +7,7 @@ import { CardSkeleton } from "@/components/dashboard/card-skeleton"
 import { Header } from "@/components/layout/header"
 import { ServiceGrid } from "@/components/dashboard/service-grid"
 import { TokenCard } from "@/components/dashboard/token-card"
+import { JobEnginesCard } from "@/components/dashboard/job-engines-card"
 import { ClaudeTopicCard } from "@/components/dashboard/claude-topic-card"
 import { RateLimitCard } from "@/components/dashboard/rate-limit-card"
 import { ResourceRail } from "@/components/dashboard/resource-rail"
@@ -58,6 +59,7 @@ export default function Home() {
       <Suspense fallback={<CardSkeleton />}>
         <StateHubCard />
       </Suspense>
+      <JobEnginesCard />
       <TokenCard />
       <ClaudeTopicCard />
       <RateLimitCard />
