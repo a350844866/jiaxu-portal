@@ -13,7 +13,7 @@
  */
 
 export const GLM_SNAPSHOT_SCHEMA = 1
-/** timer 5min 一跳; 连丢 3 跳(15min)才算陈旧, 与 claude-quota / claude-topics 一致 */
+/** timer 5min 一跳; 连丢 3 跳(15min)才算陈旧, 与 claude-topics 一致 */
 export const GLM_STALE_MS = 15 * 60 * 1000
 /** 快照 ts 允许领先本机时钟的上限; 再往前就是坏帧/时钟偏差 */
 export const GLM_FUTURE_SKEW_MS = 5 * 60 * 1000

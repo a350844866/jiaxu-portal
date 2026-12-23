@@ -3,18 +3,7 @@
 import { useEffect, useState, type ReactNode } from "react"
 import { Gauge, Zap, Sparkles, Cpu, Bot, ChevronDown } from "lucide-react"
 import { cn } from "@/lib/utils"
-import {
-  ageWithDrift,
-  fmtCountdown,
-  fmtResetClock,
-  isRolledOver,
-  limitLabel,
-  limitUsd,
-  sortLimits,
-  QUOTA_STALE_MS,
-  type ClaudeQuota,
-  type QuotaLimit,
-} from "@/lib/claude-quota-pure"
+import { ageWithDrift, isRolledOver } from "@/lib/quota-time"
 import {
   agyBucketView,
   agyGroupLabel,
@@ -65,8 +54,6 @@ interface ProductGroup {
 interface RateLimitData {
   as_of: string
   groups: ProductGroup[]
-  /** Max 官方配额帧(宿主 5min 采样); 缺失/陈旧由 ok/stale 如实带出 */
-  claude_quota?: ClaudeQuota
   /** Antigravity(agy) 官方额度帧(宿主 10min 采样); 缺失/陈旧/最近一次失败由 ok/stale/last_error 如实带出 */
   agy_quota?: AgyQuota
   /** Antigravity(agy) token 用量快照(宿主 5min 合并家服 / MBP / 电竞房); 缺失/陈旧由 ok/stale 带出 */
@@ -117,112 +104,6 @@ function utilizationTone(u: number | null): string {
   if (u >= 90) return "bg-red-500"
   if (u >= 70) return "bg-amber-500"
   return "bg-violet-500"
-}
-
-function QuotaBar({ limit, quota, now }: { limit: QuotaLimit; quota: Extract<ClaudeQuota, { ok: true }>; now: number }) {
-  const label = limitLabel(limit)
-  // 帧最多 5 分钟旧: 窗口已翻转而下一帧未到, 帧里的 % 是上一窗口的, 不能画成当前
-  const rolled = isRolledOver(limit.resets_at, now)
-  const u = rolled ? null : limit.percent
-  const { usd, by_model } = limitUsd(limit, quota)
-  const usdTitle = Object.entries(by_model)
-    .sort((a, b) => b[1] - a[1])
-    .map(([m, v]) => `${m.replace(/^claude-/, "")} ${fmtCost(v)}`)
-    .join(" · ")
-  const weekly = limit.group === "weekly" || limit.kind.startsWith("weekly")
-  return (
-    <div className="flex items-center gap-2 text-xs sm:gap-3">
-      <span className={cn("w-24 flex-shrink-0 truncate", limit.is_active ? "text-zinc-200" : "text-zinc-400")} title={`官方 kind=${limit.kind}${limit.is_active ? " · 当前生效" : ""}`}>
-        {label}
-      </span>
-      <div
-        className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-zinc-800"
-        role="progressbar"
-        aria-label={`${label} 官方配额已用`}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={u ?? undefined}
-        aria-valuetext={u === null ? "未知" : `${u}%`}
-      >
-        <div className={cn("h-full rounded-full", utilizationTone(u))} style={{ width: `${u ?? 0}%` }} />
-      </div>
-      <span className="w-10 flex-shrink-0 text-right font-mono tabular-nums text-zinc-100">
-        {u === null ? "—" : `${u}%`}
-      </span>
-      <span
-        className="flex-shrink-0 whitespace-nowrap text-right tabular-nums text-zinc-500"
-        title={limit.resets_at ? `官方 resets_at(UTC): ${limit.resets_at}` : undefined}
-      >
-        {rolled ? (
-          <>已重置<span className="text-zinc-600"> · 等下次采样</span></>
-        ) : (
-          <>
-            重置 {fmtCountdown(limit.resets_at, now)}
-            {limit.resets_at && <span className="hidden text-zinc-600 sm:inline"> · {fmtResetClock(limit.resets_at, weekly)}</span>}
-          </>
-        )}
-      </span>
-      <span
-        className="hidden w-24 flex-shrink-0 whitespace-nowrap text-right font-mono tabular-nums text-zinc-500 sm:inline"
-        title={
-          quota.db_error
-            ? `采样器查 MySQL 失败: ${quota.db_error}`
-            : usdTitle
-              ? `同窗口内按 API 标价折算: ${usdTitle}`
-              : "同窗口内按 API 标价折算"
-        }
-      >
-        {usd === null ? (quota.db_error ? "折算 —" : "") : `折算 ${fmtCost(usd)}`}
-      </span>
-    </div>
-  )
-}
-
-/**
- * Max 官方配额(与 Claude Code /usage 同源). 与下面各模型 tile 的 $ 是两套口径:
- * tile 的 $ = API 标价折算(Fable 5.1 cache read $0.25 会显得"没用多少"), 这里才是订阅真正扣的.
- * 故意放在折叠区外面 —— 折叠 tile 也要一眼看到配额.
- */
-function OfficialQuota({ quota, now, fetchedAt }: { quota: ClaudeQuota | undefined; now: number; fetchedAt: number }) {
-  if (!quota || now === 0 || fetchedAt === 0) return null
-  if (!quota.ok) {
-    return (
-      <div className="border-t border-zinc-800/60 px-4 py-2 text-xs text-amber-400">
-        Max 官方配额不可用: {quota.error}
-        {quota.age_seconds !== null && (
-          <span className="text-zinc-600">（采样 {ageLabel(ageWithDrift(quota.age_seconds, fetchedAt, now))}）</span>
-        )}
-      </div>
-    )
-  }
-  // 服务端算的 age 冻在最后一次成功拉取; 这里按本机时钟继续走, 轮询断了也不会一直显示"刚刚"
-  const age = ageWithDrift(quota.age_seconds, fetchedAt, now)
-  const stale = quota.stale || age * 1000 > QUOTA_STALE_MS
-  // 2026-10-31 起官方不再给 session 条(疑似 Ultra 取消 5h 限额); 明示是官方没给, 不是这边漏画.
-  // 放在标题紧后面: 副标题很长且 truncate, 放末尾手机上第一个被截掉
-  const noSession = !quota.limits.some((l) => l.kind === "session")
-  const subtitle = "与 /usage 同源 · 5min 采样 · 「折算 $」= 同窗 API 标价折算"
-  return (
-    <div className="border-t border-zinc-800/60 px-4 py-3">
-      <div className="mb-2 flex items-center justify-between gap-2 text-xs">
-        <span className="min-w-0 truncate text-zinc-400" title={noSession ? `官方未返回 5h 窗 · ${subtitle}` : subtitle}>
-          Max 官方配额
-          {noSession && <span className="text-zinc-500"> · 官方未返回 5h 窗</span>}
-          <span className="text-zinc-600"> · {subtitle}</span>
-        </span>
-        <span className={cn("flex-shrink-0", stale ? "text-amber-400" : "text-zinc-600")} title={`采样帧 ts(UTC): ${quota.sampled_at}`}>
-          采样 {ageLabel(age)}
-          {stale && " · 已陈旧"}
-        </span>
-      </div>
-      {quota.limits_note && <div className="mb-1.5 text-xs text-amber-400">{quota.limits_note}</div>}
-      <div className="flex flex-col gap-1.5">
-        {sortLimits(quota.limits).map((l) => (
-          <QuotaBar key={`${l.kind}:${l.scope_model ?? ""}`} limit={l} quota={quota} now={now} />
-        ))}
-      </div>
-    </div>
-  )
 }
 
 function AgyQuotaBar({ bucket, group, now, used }: { bucket: AgyBucket; group: string; now: number; used: AgyTokens | null }) {
@@ -497,10 +378,9 @@ function AgySection({ quota, usage, now, fetchedAt }: { quota: AgyQuota | undefi
   )
 }
 
-function ProductSection({ group, quota, now, fetchedAt }: { group: ProductGroup; quota?: ClaudeQuota; now: number; fetchedAt: number }) {
+function ProductSection({ group }: { group: ProductGroup }) {
   const [open, setOpen] = useState(true)
   const pmeta = PROVIDER_META[group.provider]
-  const isClaude = group.provider === "claude"
 
   return (
     <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 overflow-hidden">
@@ -517,8 +397,6 @@ function ProductSection({ group, quota, now, fetchedAt }: { group: ProductGroup;
         </div>
         <ChevronDown className={cn("h-4 w-4 text-zinc-500 transition-transform", open && "rotate-180")} />
       </button>
-
-      {isClaude && <OfficialQuota quota={quota} now={now} fetchedAt={fetchedAt} />}
 
       {open && (
         <div className="grid gap-3 p-3 pt-0 sm:grid-cols-2 lg:grid-cols-3">
@@ -587,7 +465,7 @@ function ProductSection({ group, quota, now, fetchedAt }: { group: ProductGroup;
 export function RateLimitCard() {
   const [data, setData] = useState<RateLimitData | null>(null)
   const [err, setErr] = useState<string | null>(null)
-  // 最近一次成功拉取的时刻 + 本机时钟(10s 一跳), 供官方配额倒计时/采样年龄用;
+  // 最近一次成功拉取的时刻 + 本机时钟(10s 一跳), 供 Antigravity 额度倒计时/采样年龄用;
   // 都不能在渲染里 Date.now()(react-hooks/purity), 所以走 state
   const [fetchedAt, setFetchedAt] = useState(0)
   const [now, setNow] = useState(0)
@@ -617,7 +495,7 @@ export function RateLimitCard() {
     return (
       <section className="mb-6">
         <div className="rounded-xl border border-red-900/40 bg-red-950/20 p-3 text-xs text-red-300">
-          额度数据不可用: {err}
+          用量数据不可用: {err}
         </div>
       </section>
     )
@@ -647,13 +525,7 @@ export function RateLimitCard() {
 
       <div className="space-y-3">
         {data?.groups.map((g) => (
-          <ProductSection
-            key={g.provider}
-            group={g}
-            quota={g.provider === "claude" ? data?.claude_quota : undefined}
-            now={now}
-            fetchedAt={fetchedAt}
-          />
+          <ProductSection key={g.provider} group={g} />
         ))}
         <AgySection quota={data?.agy_quota} usage={data?.agy_usage} now={now} fetchedAt={fetchedAt} />
       </div>

@@ -11,7 +11,7 @@
  * 采样失败时采样器把帧写成 ok:false + error, 但 groups / sampled_at 保留上一次成功的 —— 所以这里以
  * 「有没有可用的桶」判 ok, 最近一次失败的原因放 last_error, 新旧靠 sampled_at 的年龄说话.
  */
-import { fmtCountdown, fmtResetClock, isRolledOver, parseIsoMs } from "./claude-quota-pure"
+import { fmtCountdown, fmtResetClock, isRolledOver, parseIsoMs } from "./quota-time"
 
 export type AgyWindow = "5h" | "weekly" | "other"
 export type AgyStatus = "refreshes" | "available" | "exhausted" | "disabled" | "unknown"
@@ -55,7 +55,7 @@ export type AgyQuota =
 
 /** timer 10min 一跳; 连丢 2 跳再留 5 分钟余量才算陈旧 */
 export const AGY_STALE_MS = 25 * 60 * 1000
-/** 帧 ts 允许领先本机时钟的上限, 同 claude-quota */
+/** 帧 ts 允许领先本机时钟的上限 */
 export const AGY_FUTURE_SKEW_MS = 5 * 60 * 1000
 /** 正常帧 ~1.3KB */
 export const AGY_MAX_BYTES = 64 * 1024

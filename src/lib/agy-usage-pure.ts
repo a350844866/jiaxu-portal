@@ -10,7 +10,7 @@
  * 三台机器合计的 token —— 同一个号, 额度共用.
  * 快照里的模型名 / 项目目录名来自来源机: 只当文本展示, 长度截断.
  */
-import { parseIsoMs } from "./claude-quota-pure"
+import { parseIsoMs } from "./quota-time"
 
 export type AgyTokens = {
   gens: number
