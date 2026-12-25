@@ -31,12 +31,16 @@ function checkOne(service: ServiceDefinition): Promise<HealthResult> {
         ...(d ? { dispatcher: d } : {}),
       } as RequestInit)
     )
-    .then((res) => ({
-      id: service.id,
-      status: (res.ok || res.status < 500 ? "up" : "down") as HealthResult["status"],
-      responseTimeMs: Date.now() - start,
-      checkedAt: new Date().toISOString(),
-    }))
+    .then((res) => {
+      // Release keep-alive socket back to undici pool instead of leaking unread body
+      res.body?.cancel().catch(() => {})
+      return {
+        id: service.id,
+        status: (res.ok || res.status < 500 ? "up" : "down") as HealthResult["status"],
+        responseTimeMs: Date.now() - start,
+        checkedAt: new Date().toISOString(),
+      }
+    })
     .catch(() => ({
       id: service.id,
       status: "down" as const,

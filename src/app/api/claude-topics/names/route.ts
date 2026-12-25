@@ -29,6 +29,7 @@ import { createHash, randomBytes } from "node:crypto"
 import path from "node:path"
 import { fetchTopicSnapshot } from "@/lib/claude-topics"
 import { migrateLegacy } from "@/lib/workstream-legacy"
+import { assertSameOriginWrite, readTextBounded } from "@/lib/request-security"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -40,6 +41,14 @@ const MAX_NAME_LEN = 40
 const MAX_ENTRIES = 64
 /** 32KB 够 11 条名字用几百倍；超了直接拒，不进 JSON.parse */
 const MAX_BODY_BYTES = 32 * 1024
+
+// 串行化并发 PUT，避免读-改-写交错导致丢失更新
+let writeQueue: Promise<unknown> = Promise.resolve()
+function withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = writeQueue.then(fn, fn)
+  writeQueue = next.catch(() => {})
+  return next
+}
 
 type Loaded = { text: string; revision: string } | { missing: true }
 
@@ -162,30 +171,26 @@ export async function GET() {
 }
 
 export async function PUT(req: Request) {
-  // body 上限前置：先看 Content-Length，避免限制发生在完整缓冲之后
-  const declared = Number(req.headers.get("content-length") ?? "0")
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-    return NextResponse.json(
-      { error: `请求体过大（上限 ${MAX_BODY_BYTES} 字节）` },
-      { status: 413 }
-    )
-  }
-  const rawText = await req.text()
-  if (Buffer.byteLength(rawText, "utf8") > MAX_BODY_BYTES) {
-    return NextResponse.json(
-      { error: `请求体过大（上限 ${MAX_BODY_BYTES} 字节）` },
-      { status: 413 }
-    )
+  const originErr = assertSameOriginWrite(req, { requireJson: true })
+  if (originErr) return originErr
+
+  // 流式限长读取，防止 chunked 传输无 Content-Length 时撑爆堆内存
+  const bodyRes = await readTextBounded(req, MAX_BODY_BYTES)
+  if (!bodyRes.ok) {
+    return NextResponse.json({ error: bodyRes.error }, { status: bodyRes.status })
   }
 
   let body: unknown
   try {
-    body = JSON.parse(rawText)
+    body = JSON.parse(bodyRes.text)
   } catch {
     return NextResponse.json({ error: "请求体不是合法 JSON" }, { status: 400 })
   }
   const incoming = (body as { names?: unknown })?.names
   const baseRevision = (body as { base_revision?: unknown })?.base_revision
+  if (typeof baseRevision !== "string") {
+    return NextResponse.json({ error: "缺 base_revision" }, { status: 400 })
+  }
   if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
     return NextResponse.json({ error: "需要 names 对象" }, { status: 400 })
   }
@@ -209,77 +214,78 @@ export async function PUT(req: Request) {
     )
   }
 
-  // 读当前盘上内容作为基线。读失败（非 ENOENT）必须中止——否则会用空配置覆盖真文件
-  let merged: Record<string, string> = {}
-  let currentRevision: string | null = null
-  try {
-    const c = await loadConf()
-    if (!("missing" in c)) {
-      merged = migrateLegacy(parseConf(c.text), legal.legacy, legal.ids)
-      currentRevision = c.revision
+  return withWriteLock(async () => {
+    // 读当前盘上内容作为基线。读失败（非 ENOENT）必须中止——否则会用空配置覆盖真文件
+    let merged: Record<string, string> = {}
+    let currentRevision: string | null = null
+    try {
+      const c = await loadConf()
+      if (!("missing" in c)) {
+        merged = migrateLegacy(parseConf(c.text), legal.legacy, legal.ids)
+        currentRevision = c.revision
+      }
+    } catch (e) {
+      console.error("[claude-topics/names] loadConf failed:", e)
+      return NextResponse.json(
+        { error: "读现有配置失败，已中止保存（不覆盖）" },
+        { status: 500 }
+      )
     }
-  } catch (e) {
-    return NextResponse.json(
-      { error: "读现有配置失败，已中止保存（不覆盖）: " + (e instanceof Error ? e.message : String(e)) },
-      { status: 500 }
-    )
-  }
 
-  // 乐观并发：调用方给了 base_revision 就必须与盘上一致，否则让它重新加载再合并
-  if (typeof baseRevision === "string" && baseRevision !== (currentRevision ?? "")) {
+    // 乐观并发：必须携带与盘上一致的 base_revision，否则 409 让前端重新加载再合并
+    if (baseRevision !== (currentRevision ?? "")) {
+      return NextResponse.json(
+        {
+          error: "配置已被其它地方修改，请重新加载后再保存",
+          your_base: baseRevision,
+          current_revision: currentRevision,
+        },
+        { status: 409 }
+      )
+    }
+
+    const sanitized: string[] = []
+    const unset: string[] = []
+    for (const [k, v] of entries) {
+      const clean = sanitizeName(v)
+      if (clean === null) {
+        delete merged[k] // 空值 = 删掉覆盖，回落内置默认名
+        unset.push(k)
+        continue
+      }
+      if (clean !== String(v).trim()) sanitized.push(k)
+      merged[k] = clean
+    }
+
+    const text = serializeConf(merged, legal.ids)
+    // 每请求独立 tmp：固定名会让并发 PUT 互相 rename 对方的内容
+    const tmp = `${NAMES_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
+    let newRevision: string
+    try {
+      await fs.writeFile(tmp, text, "utf8")
+      newRevision = rev(Buffer.from(text, "utf8"))
+      await fs.rename(tmp, NAMES_FILE) // 同目录 rename 原子，读者永远看不到半截
+    } catch (e) {
+      try {
+        await fs.unlink(tmp)
+      } catch {
+        /* tmp 可能没建出来 */
+      }
+      console.error("[claude-topics/names] write failed:", e)
+      return NextResponse.json({ error: "写入失败" }, { status: 500 })
+    }
+
     return NextResponse.json(
       {
-        error: "配置已被其它地方修改，请重新加载后再保存",
-        your_base: baseRevision,
-        current_revision: currentRevision,
+        ok: true,
+        file: NAMES_FILE,
+        revision: newRevision,
+        overrides: merged,
+        unset,
+        sanitized,
+        note: "已落盘；家服快照 timer ≤5 分钟读到后卡片才更新",
       },
-      { status: 409 }
+      { headers: { "Cache-Control": "no-store" } }
     )
-  }
-
-  const sanitized: string[] = []
-  const unset: string[] = []
-  for (const [k, v] of entries) {
-    const clean = sanitizeName(v)
-    if (clean === null) {
-      delete merged[k] // 空值 = 删掉覆盖，回落内置默认名
-      unset.push(k)
-      continue
-    }
-    if (clean !== String(v).trim()) sanitized.push(k)
-    merged[k] = clean
-  }
-
-  const text = serializeConf(merged, legal.ids)
-  // 每请求独立 tmp：固定名会让并发 PUT 互相 rename 对方的内容
-  const tmp = `${NAMES_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
-  let newRevision: string
-  try {
-    await fs.writeFile(tmp, text, "utf8")
-    newRevision = rev(Buffer.from(text, "utf8"))
-    await fs.rename(tmp, NAMES_FILE) // 同目录 rename 原子，读者永远看不到半截
-  } catch (e) {
-    try {
-      await fs.unlink(tmp)
-    } catch {
-      /* tmp 可能没建出来 */
-    }
-    return NextResponse.json(
-      { error: "写入失败: " + (e instanceof Error ? e.message : String(e)) },
-      { status: 500 }
-    )
-  }
-
-  return NextResponse.json(
-    {
-      ok: true,
-      file: NAMES_FILE,
-      revision: newRevision,
-      overrides: merged,
-      unset,
-      sanitized,
-      note: "已落盘；家服快照 timer ≤5 分钟读到后卡片才更新",
-    },
-    { headers: { "Cache-Control": "no-store" } }
-  )
+  })
 }

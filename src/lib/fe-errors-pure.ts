@@ -91,7 +91,14 @@ export function aggregateFeErrors(ndjson: string): FeErrorSummary {
       continue
     }
     const sig = typeof ev.sig === "string" && ev.sig ? ev.sig : "(no-sig)"
-    const n = Math.max(1, Number(ev.count) || 1)
+    const countVal: unknown = ev.count
+    const rawCount =
+      typeof countVal === "number"
+        ? countVal
+        : typeof countVal === "string" && countVal.trim() !== ""
+          ? Number(countVal)
+          : NaN
+    const n = Number.isFinite(rawCount) && rawCount >= 1 ? Math.min(Math.floor(rawCount), 1_000_000) : 1
     total += n
     const staffId = typeof ev.staffId === "string" ? ev.staffId : ""
     if (staffId) allUsers.add(staffId)

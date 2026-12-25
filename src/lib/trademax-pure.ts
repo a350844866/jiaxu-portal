@@ -211,6 +211,12 @@ export function performance(deals: Deal[]): Performance {
       else rev++
     }
   })
+  let maxWin: number | null = null
+  let maxLoss: number | null = null
+  for (const d of deals) {
+    if (maxWin === null || d.profit > maxWin) maxWin = d.profit
+    if (maxLoss === null || d.profit < maxLoss) maxLoss = d.profit
+  }
   return {
     n: deals.length,
     wins: wins.length,
@@ -224,8 +230,8 @@ export function performance(deals: Deal[]): Performance {
     expectancy: deals.length ? (grossWin + grossLoss) / deals.length : null,
     grossWin,
     grossLoss,
-    maxWin: deals.length ? Math.max(...deals.map((d) => d.profit)) : null,
-    maxLoss: deals.length ? Math.min(...deals.map((d) => d.profit)) : null,
+    maxWin,
+    maxLoss,
     maxLossStreak: maxStreak,
     afterLossSameDir: same,
     afterLossReverse: rev,
@@ -617,14 +623,33 @@ export function parseLiveFeed(text: string, limit = 40): LiveEvent[] {
     } catch {
       continue
     }
+    if (!rec || typeof rec !== "object" || typeof rec.t !== "string" || !rec.t.trim() || !Array.isArray(rec.rows)) {
+      continue
+    }
     const positions: OpenPosition[] = []
     let bar: AccountBar = { balance: null, equity: null, freeMargin: null }
-    for (const r of rec.rows ?? []) {
-      if (r[0]?.startsWith("Balance:")) bar = parseAccountBar(r[0])
-      else {
+    let sawMalformedRow = false
+    for (const r of rec.rows) {
+      if (!Array.isArray(r) || r.length === 0) {
+        sawMalformedRow = true
+        continue
+      }
+      if (typeof r[0] === "string" && r[0].startsWith("Balance:")) {
+        const parsedBar = parseAccountBar(r[0])
+        if (parsedBar.balance === null && parsedBar.equity === null && parsedBar.freeMargin === null) {
+          sawMalformedRow = true
+        } else {
+          bar = parsedBar
+        }
+      } else {
         const p = parsePositionRow(r)
         if (p) positions.push(p)
+        else sawMalformedRow = true
       }
+    }
+    // 只要存在无法解析的异常行，跳过整条快照（防止异常持仓行伴随正常 Balance 行被误判为平仓）
+    if (sawMalformedRow) {
+      continue
     }
     let kind: LiveEvent["kind"] = "other"
     let note = ""
@@ -721,48 +746,56 @@ export interface EntryAnalysis {
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export function parseEntryAnalysis(raw: any): EntryAnalysis | null {
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.features)) return null
-  const t = raw.tick
+  const numOrNull = (v: unknown): number | null =>
+    typeof v === "number" && Number.isFinite(v) ? v : null
+  const numOrZero = (v: unknown): number =>
+    typeof v === "number" && Number.isFinite(v) ? v : 0
+  const t = raw.tick && typeof raw.tick === "object" ? raw.tick : null
   return {
     generatedAt: String(raw.generated_at ?? ""),
     tick: t ? {
       generatedAt: String(t.generated_at ?? ""),
-      n: Number(t.n ?? 0),
-      move120s: t.move_120s ?? null,
-      move30s: t.move_30s ?? null,
-      move10s: t.move_10s ?? null,
-      withTrend10s: Number(t.with_trend_10s ?? 0),
-      withTrend30s: Number(t.with_trend_30s ?? 0),
-      brokerSpread: t.broker_spread ?? null,
-      feedSpreadMedian: t.feed_spread_median ?? null,
+      n: numOrZero(t.n),
+      move120s: numOrNull(t.move_120s),
+      move30s: numOrNull(t.move_30s),
+      move10s: numOrNull(t.move_10s),
+      withTrend10s: numOrZero(t.with_trend_10s),
+      withTrend30s: numOrZero(t.with_trend_30s),
+      brokerSpread: numOrNull(t.broker_spread),
+      feedSpreadMedian: numOrNull(t.feed_spread_median),
     } : null,
-    decisions: Number(raw.decisions ?? 0),
-    aligned: Number(raw.aligned ?? 0),
-    baselineSamples: Number(raw.baseline_samples ?? 0),
+    decisions: numOrZero(raw.decisions),
+    aligned: numOrZero(raw.aligned),
+    baselineSamples: numOrZero(raw.baseline_samples),
     trendAgreement: Object.entries(raw.trend_agreement ?? {})
-      .map(([w, share]) => ({ window: Number(w), share: Number(share) }))
+      .filter(([, share]) => typeof share === "number" && Number.isFinite(share))
+      .map(([w, share]) => ({ window: Number(w), share: share as number }))
+      .filter((x) => Number.isFinite(x.window))
       .sort((a, b) => a.window - b.window),
-    features: raw.features.map((f: any) => ({
-      key: String(f.key), label: String(f.label),
-      real: Number(f.real), base: Number(f.base), z: Number(f.z),
-    })),
+    features: raw.features
+      .filter((f: any) => f && typeof f === "object")
+      .map((f: any) => ({
+        key: String(f.key ?? ""), label: String(f.label ?? ""),
+        real: numOrZero(f.real), base: numOrZero(f.base), z: numOrZero(f.z),
+      })),
     clock: {
-      secondsInFirst5: Number(raw.clock?.seconds_in_first5 ?? 0),
-      minuteMod5: Number(raw.clock?.minute_mod5 ?? 0),
-      minuteMod15: Number(raw.clock?.minute_mod15 ?? 0),
-      n: Number(raw.clock?.n ?? 0),
+      secondsInFirst5: numOrZero(raw.clock?.seconds_in_first5),
+      minuteMod5: numOrZero(raw.clock?.minute_mod5),
+      minuteMod15: numOrZero(raw.clock?.minute_mod15),
+      n: numOrZero(raw.clock?.n),
     },
     pullback: {
-      distExt30Median: raw.pullback?.dist_ext30_median ?? null,
-      atrMedian: raw.pullback?.atr_median ?? null,
-      distInAtr: raw.pullback?.dist_in_atr ?? null,
-      alreadyBroken: Number(raw.pullback?.already_broken ?? 0),
-      within1Atr: Number(raw.pullback?.within_1atr ?? 0),
-      n: Number(raw.pullback?.n ?? 0),
+      distExt30Median: numOrNull(raw.pullback?.dist_ext30_median),
+      atrMedian: numOrNull(raw.pullback?.atr_median),
+      distInAtr: numOrNull(raw.pullback?.dist_in_atr),
+      alreadyBroken: numOrZero(raw.pullback?.already_broken),
+      within1Atr: numOrZero(raw.pullback?.within_1atr),
+      n: numOrZero(raw.pullback?.n),
     },
     gaps: {
-      medianMin: raw.gaps?.median_min ?? null,
-      under2min: Number(raw.gaps?.under2min ?? 0),
-      n: Number(raw.gaps?.n ?? 0),
+      medianMin: numOrNull(raw.gaps?.median_min),
+      under2min: numOrZero(raw.gaps?.under2min),
+      n: numOrZero(raw.gaps?.n),
     },
   }
 }

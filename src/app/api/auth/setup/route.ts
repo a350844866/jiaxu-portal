@@ -8,21 +8,34 @@ import {
   createSessionToken,
   sessionCookieOptions,
 } from "@/lib/auth"
+import { assertSameOriginWrite, readTextBounded } from "@/lib/request-security"
 
 export const dynamic = "force-dynamic"
 
+const MAX_BODY_BYTES = 8 * 1024
+
 export async function POST(request: NextRequest) {
+  const originErr = assertSameOriginWrite(request, { requireJson: true })
+  if (originErr) return originErr
+
   // Only allow setup once
   if (await isSetupComplete()) {
     return NextResponse.json({ error: "已完成设置，无法重复操作" }, { status: 400 })
   }
 
-  const body = await request.json()
-  const { password, totpSecret, totpCode } = body as {
-    password: string
-    totpSecret: string
-    totpCode: string
+  const bodyRes = await readTextBounded(request, MAX_BODY_BYTES)
+  if (!bodyRes.ok) {
+    return NextResponse.json({ error: bodyRes.error }, { status: bodyRes.status })
   }
+  let body: { password?: unknown; totpSecret?: unknown; totpCode?: unknown }
+  try {
+    body = JSON.parse(bodyRes.text)
+  } catch {
+    return NextResponse.json({ error: "请求体不是合法 JSON" }, { status: 400 })
+  }
+  const password = typeof body?.password === "string" ? body.password : ""
+  const totpSecret = typeof body?.totpSecret === "string" ? body.totpSecret : ""
+  const totpCode = typeof body?.totpCode === "string" ? body.totpCode : ""
 
   if (!password || password.length < 6) {
     return NextResponse.json({ error: "密码至少 6 位" }, { status: 400 })

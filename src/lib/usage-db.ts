@@ -3,8 +3,11 @@ import Database from "better-sqlite3"
 import path from "path"
 import fs from "fs"
 import os from "os"
+import { StringDecoder } from "node:string_decoder"
 
 let pool: mysql.Pool | null = null
+
+const MYSQL_QUERY_TIMEOUT_MS = 15_000
 
 function getPool(): mysql.Pool {
   if (pool) return pool
@@ -16,9 +19,53 @@ function getPool(): mysql.Pool {
     database: process.env.USAGE_DB_NAME || "claude_usage",
     connectionLimit: 4,
     waitForConnections: true,
+    queueLimit: 20,
+    connectTimeout: 5000,
     enableKeepAlive: true,
   })
   return pool
+}
+
+async function timedQuery<T extends mysql.RowDataPacket[]>(
+  sql: string,
+  values: unknown[]
+): Promise<T> {
+  const p = getPool()
+  let conn: mysql.PoolConnection | null = null
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | null = null
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      try { conn?.destroy() } catch {}
+      reject(new Error(`MySQL query timed out after ${MYSQL_QUERY_TIMEOUT_MS}ms`))
+    }, MYSQL_QUERY_TIMEOUT_MS)
+  })
+
+  const run = async (): Promise<T> => {
+    conn = await p.getConnection()
+    if (timedOut) {
+      conn.release()
+      throw new Error(`MySQL query timed out after ${MYSQL_QUERY_TIMEOUT_MS}ms`)
+    }
+    try {
+      const [rows] = await conn.query<T>({ sql, timeout: MYSQL_QUERY_TIMEOUT_MS }, values)
+      return rows
+    } finally {
+      if (timedOut) {
+        try { conn.destroy() } catch {}
+      } else {
+        conn.release()
+      }
+    }
+  }
+
+  try {
+    return await Promise.race([run(), timeoutPromise])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 // --- 北京时间 (UTC+8) 时间边界 ---
@@ -362,14 +409,13 @@ export function partitionRowsByHost(rows: mysql.RowDataPacket[]): {
 }
 
 export async function getUsageLive(): Promise<UsageLive> {
-  const p = getPool()
   const todayUtc = beijingTodayUtc().toISOString().slice(0, 19).replace("T", " ")
   const monthUtc = beijingMonthStartUtc().toISOString().slice(0, 19).replace("T", " ")
   // 分桶查询与下面的 Claude 池查询共用同一个时间上界：两条 SQL 之间有 await（Codex
   // sqlite / tracer 文件读），期间 watcher 新落地的事件只会进后查的那条，页面上就是
   // 「今日合计」与「Claude 池」差几分钱。取同一快照上界后两边严格对账。
   const asOfUtc = new Date().toISOString().slice(0, 23).replace("T", " ")
-  const [rows] = await p.query<mysql.RowDataPacket[]>(
+  const rows = await timedQuery<mysql.RowDataPacket[]>(
     `
     SELECT
       system_name,
@@ -470,7 +516,7 @@ export async function getUsageLive(): Promise<UsageLive> {
   // 别的计费池(展志只用 Claude，混入会稀释他的占比)。单查询原子取 claude 总量 + zz
   // 切片，避免「先查总量再查 zz」两步之间有新事件落地导致 mine 短暂为负 / pct >100。
   // 上界 asOfUtc 与上面分桶查询同一快照，保证 mine + zz 恒等于 totals 的 usage_events 部分。
-  const [zzRows] = await p.query<mysql.RowDataPacket[]>(
+  const zzRows = await timedQuery<mysql.RowDataPacket[]>(
     `SELECT
        COALESCE(SUM(cost_usd), 0) AS claude_total,
        COALESCE(SUM(IF(project = '/home/jiaxu/zz-claude' OR project LIKE '/home/jiaxu/zz-claude/%', cost_usd, 0)), 0) AS zz_cost
@@ -560,10 +606,9 @@ function getOrCreateClaudeTierUsage(byTier: Map<ClaudeTier, ModelUsage>, tier: C
 
 /** Claude 的「本周」从 weeklyResetUtc() 起算; Codex 仍按它自己的重置点 */
 export async function getRateLimitUsage(): Promise<RateLimitData> {
-  const p = getPool()
   const todayUtc = beijingTodayUtc().toISOString().slice(0, 19).replace("T", " ")
   const resetUtc = weeklyResetUtc().toISOString().slice(0, 19).replace("T", " ")
-  const [rows] = await p.query<mysql.RowDataPacket[]>(
+  const rows = await timedQuery<mysql.RowDataPacket[]>(
     `
     SELECT
       model,
@@ -664,7 +709,7 @@ interface CodexSessionTokens {
 
 function computeCodexCost(model: string, input: number, cached: number, output: number): number {
   const p = OPENAI_PRICING[model] ?? DEFAULT_PRICING
-  const uncached = input - cached
+  const uncached = Math.max(0, input - cached)
   return (uncached * p.input + cached * p.cached + output * p.output) / 1_000_000
 }
 
@@ -705,28 +750,29 @@ function codexSources(): CodexSource[] {
 function readCodexSessionsFrom(src: CodexSource, tmpTag: string, sinceEpoch: number): CodexSessionTokens[] {
   interface ThreadRow { id: string; model: string; created_at: number; tokens_used: number }
   let threads: ThreadRow[] = []
-  const tmpBase = path.join(os.tmpdir(), `codex_state_${tmpTag}.sqlite`)
+  let tmpDir: string | null = null
+  let db: Database.Database | null = null
   try {
-    // 先清掉上次失败残留的 sidecar，避免把旧 -wal/-shm 跟新 db 一起 open 造成不一致
-    try { fs.unlinkSync(tmpBase + "-wal") } catch {}
-    try { fs.unlinkSync(tmpBase + "-shm") } catch {}
+    // 每次调用使用独立私有临时目录，杜绝多进程/并发请求互相覆盖或误删 sqlite 副本
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `codex_state_${tmpTag}_`))
+    const tmpBase = path.join(tmpDir, "state.sqlite")
     fs.copyFileSync(src.dbPath, tmpBase)
     const walSrc = src.dbPath + "-wal"
     const shmSrc = src.dbPath + "-shm"
     if (fs.existsSync(walSrc)) fs.copyFileSync(walSrc, tmpBase + "-wal")
     if (fs.existsSync(shmSrc)) fs.copyFileSync(shmSrc, tmpBase + "-shm")
-    const db = new Database(tmpBase, { readonly: true })
+    db = new Database(tmpBase, { readonly: true })
     threads = db.prepare(
       `SELECT id, COALESCE(model,'unknown') AS model, created_at, tokens_used
        FROM threads WHERE created_at >= ? ORDER BY created_at`
     ).all(sinceEpoch) as ThreadRow[]
-    db.close()
   } catch {
     return []
   } finally {
-    // 无论成功失败都清 sidecar（失败路径也清，否则下次 open 旧 sidecar）
-    try { fs.unlinkSync(tmpBase + "-wal") } catch {}
-    try { fs.unlinkSync(tmpBase + "-shm") } catch {}
+    try { db?.close() } catch {}
+    if (tmpDir) {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+    }
   }
 
   if (threads.length === 0) return []
@@ -879,18 +925,18 @@ function readHeadTail(
   const fd = fs.openSync(filePath, "r")
   try {
     const hLen = Math.min(headBytes, size)
-    const hBuf = Buffer.allocUnsafe(hLen)
-    fs.readSync(fd, hBuf, 0, hLen, 0)
+    const hBuf = Buffer.alloc(hLen)
+    const hRead = hLen > 0 ? fs.readSync(fd, hBuf, 0, hLen, 0) : 0
 
     const tStart = Math.max(hLen, size - tailBytes)
     const tLen = size - tStart
     let tail = ""
     if (tLen > 0) {
-      const tBuf = Buffer.allocUnsafe(tLen)
-      fs.readSync(fd, tBuf, 0, tLen, tStart)
-      tail = tBuf.toString("utf-8")
+      const tBuf = Buffer.alloc(tLen)
+      const tRead = fs.readSync(fd, tBuf, 0, tLen, tStart)
+      tail = tBuf.subarray(0, tRead).toString("utf-8")
     }
-    return { head: hBuf.toString("utf-8"), tail }
+    return { head: hBuf.subarray(0, hRead).toString("utf-8"), tail }
   } finally {
     fs.closeSync(fd)
   }
@@ -924,6 +970,8 @@ function parseCodexJsonl(sessionsDir: string, thread: { id: string; created_at: 
       const { head, tail } = readHeadTail(filePath, size, 256 * 1024, CODEX_JSONL_BIG_BYTES)
       const windowed = scanCodexLines([...head.split("\n"), ...tail.split("\n")].filter(Boolean), thread)
       if (windowed) return windowed
+      // 头尾窗口未命中时按块顺序扫描（单行上限 4 MiB），避免对百 MB JSONL 做整文件 readFileSync 撑爆堆内存
+      return scanCodexFileChunked(filePath, thread)
     }
 
     const content = fs.readFileSync(filePath, "utf-8")
@@ -933,50 +981,129 @@ function parseCodexJsonl(sessionsDir: string, thread: { id: string; created_at: 
   }
 }
 
+const MAX_JSONL_LINE_CHARS = 4 * 1024 * 1024
+
+type UsageTotals = {
+  input_tokens: number
+  cached_input_tokens: number
+  output_tokens: number
+  total_tokens: number
+}
+
+interface CodexScanState {
+  model: string
+  cwd: string
+  lastUsage: UsageTotals | null
+}
+
+function applyCodexEventLine(line: string, state: CodexScanState): void {
+  if (!line) return
+  if (!line.includes("session_meta") && !line.includes("turn_context") && !line.includes("token_count")) {
+    return
+  }
+  try {
+    const evt = JSON.parse(line)
+    if (evt.type === "session_meta" && evt.payload?.cwd) {
+      state.cwd = String(evt.payload.cwd)
+    }
+    if (evt.type === "turn_context" && evt.payload?.model) {
+      state.model = evt.payload.model
+    }
+    if (evt.type === "event_msg" && evt.payload?.type === "token_count" && evt.payload?.info?.total_token_usage) {
+      const u = evt.payload.info.total_token_usage
+      state.lastUsage = {
+        input_tokens: u.input_tokens ?? 0,
+        cached_input_tokens: u.cached_input_tokens ?? 0,
+        output_tokens: (u.output_tokens ?? 0) + (u.reasoning_output_tokens ?? 0),
+        total_tokens: u.total_tokens ?? 0,
+      }
+    }
+  } catch { /* skip malformed line */ }
+}
+
+function scanCodexFileChunked(
+  filePath: string,
+  thread: { id: string; created_at: number },
+): CodexSessionTokens | null {
+  let fd: number | null = null
+  try {
+    fd = fs.openSync(filePath, "r")
+    const buf = Buffer.alloc(256 * 1024)
+    const decoder = new StringDecoder("utf8")
+    const state: CodexScanState = { model: "unknown", cwd: "", lastUsage: null }
+    let carry = ""
+    let skipUntilNewline = false
+
+    const feed = (chunk: string) => {
+      let start = 0
+      while (true) {
+        const nl = chunk.indexOf("\n", start)
+        if (nl < 0) {
+          if (!skipUntilNewline) {
+            const rem = chunk.slice(start)
+            if (carry.length + rem.length > MAX_JSONL_LINE_CHARS) {
+              carry = ""
+              skipUntilNewline = true
+            } else {
+              carry += rem
+            }
+          }
+          break
+        }
+        if (skipUntilNewline) {
+          skipUntilNewline = false
+          carry = ""
+        } else {
+          const lineLen = carry.length + (nl - start)
+          if (lineLen <= MAX_JSONL_LINE_CHARS) {
+            applyCodexEventLine(carry + chunk.slice(start, nl), state)
+          }
+          carry = ""
+        }
+        start = nl + 1
+      }
+    }
+
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null)
+      if (n <= 0) break
+      feed(decoder.write(buf.subarray(0, n)))
+    }
+    const tail = decoder.end()
+    if (tail) feed(tail)
+    if (!skipUntilNewline && carry && carry.length <= MAX_JSONL_LINE_CHARS) {
+      applyCodexEventLine(carry, state)
+    }
+    if (!state.lastUsage) return null
+    return { id: thread.id, model: state.model, ...state.lastUsage, created_at: thread.created_at, cwd: state.cwd }
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd) } catch {}
+    }
+  }
+}
+
 /** 按出现顺序扫 JSONL 行：cwd 取 session_meta，model 与 token_count 取最后一次出现。 */
 function scanCodexLines(
   lines: string[],
   thread: { id: string; created_at: number },
 ): CodexSessionTokens | null {
   try {
-    let model = "unknown"
-    let cwd = ""
-    let lastUsage: { input_tokens: number; cached_input_tokens: number; output_tokens: number; total_tokens: number } | null = null
-
+    const state: CodexScanState = { model: "unknown", cwd: "", lastUsage: null }
     for (const line of lines) {
-      try {
-        const evt = JSON.parse(line)
-        // Session-level cwd from the session_meta event (first line)
-        if (evt.type === "session_meta" && evt.payload?.cwd) {
-          cwd = String(evt.payload.cwd)
-        }
-        // Get model from turn_context
-        if (evt.type === "turn_context" && evt.payload?.model) {
-          model = evt.payload.model
-        }
-        // Get token usage from last token_count with info
-        if (evt.type === "event_msg" && evt.payload?.type === "token_count" && evt.payload?.info?.total_token_usage) {
-          const u = evt.payload.info.total_token_usage
-          lastUsage = {
-            input_tokens: u.input_tokens ?? 0,
-            cached_input_tokens: u.cached_input_tokens ?? 0,
-            output_tokens: (u.output_tokens ?? 0) + (u.reasoning_output_tokens ?? 0),
-            total_tokens: u.total_tokens ?? 0,
-          }
-        }
-      } catch { /* skip malformed lines */ }
+      applyCodexEventLine(line, state)
     }
-
-    if (!lastUsage) return null
-    return { id: thread.id, model, ...lastUsage, created_at: thread.created_at, cwd }
+    if (!state.lastUsage) return null
+    return { id: thread.id, model: state.model, ...state.lastUsage, created_at: thread.created_at, cwd: state.cwd }
   } catch {
     return null
   }
 }
 
 export async function getUsageBreakdown(hours = 24): Promise<BreakdownPoint[]> {
-  const p = getPool()
-  const [rows] = await p.query<mysql.RowDataPacket[]>(
+  const rows = await timedQuery<mysql.RowDataPacket[]>(
     `
     SELECT
       DATE_FORMAT(DATE_ADD(ts, INTERVAL -MINUTE(ts) MINUTE), '%Y-%m-%dT%H:00:00Z') AS hour_utc,

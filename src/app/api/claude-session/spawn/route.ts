@@ -16,6 +16,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { verifySessionToken, clientIp, COOKIE_NAME } from "@/lib/auth"
 import { spawnVaultClaude } from "@/lib/claude-spawn"
+import { assertSameOriginWrite } from "@/lib/request-security"
 
 export const dynamic = "force-dynamic"
 
@@ -24,6 +25,9 @@ const lastSpawn = new Map<string, number>()
 const SPAWN_COOLDOWN_MS = 20_000
 
 export async function POST(request: NextRequest) {
+  const originErr = assertSameOriginWrite(request)
+  if (originErr) return originErr
+
   const ip = clientIp(request.headers.get("x-real-ip"), request.headers.get("x-forwarded-for"))
 
   // 1) 登录会话（进门户已过 密码+TOTP，此 cookie 即强凭证）

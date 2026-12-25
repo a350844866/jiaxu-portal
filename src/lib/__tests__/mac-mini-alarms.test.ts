@@ -249,3 +249,66 @@ describe("routerDegraded 去抖与探针失败区分 (2026-08-13)", () => {
     expect(state.routerDegraded).toBe(false)
   })
 })
+
+describe("告警引擎边界加固 (probeError / R3去重 / Cooldown)", () => {
+  it("ping_macmini.probeError=true 时不误触发 R0", () => {
+    const probeFail = () =>
+      makeSample({
+        ssh_ok: true,
+        ping_macmini: { avg: null, max: null, mdev: null, loss: 100, probeError: true },
+        ping_router: { avg: 0.7, max: 0.8, mdev: 0.04, loss: 0 },
+      })
+    const { state } = feedSamples([probeFail(), probeFail(), probeFail()])
+    expect(state.activeAlarms.has("R0_mac_unreachable")).toBe(false)
+  })
+
+  it("R3 同 tick 内多个同名高 CPU worker 进程只计 1 次，不会提前触发", () => {
+    // 连续 4 个 tick，每个 tick 有 2 个同 procKey 的高 CPU worker（未去重会误算成 8 次触发）
+    const samples = Array(4).fill(null).map((_, i) =>
+      makeSample(
+        {
+          top_proc: [
+            makeProc("/usr/bin/worker --id=1", 100 + i, 90),
+            makeProc("/usr/bin/worker --id=2", 200 + i, 92),
+          ],
+        },
+        i * 1000
+      )
+    )
+    const { state } = feedSamples(samples)
+    expect(state.activeAlarms.has("R3_proc_cpu")).toBe(false)
+  })
+
+  it("同规则恢复后再次触发（inactive→active 跃迁）按设计契约 §4.4.3 #5 始终推送，不静默二次故障", () => {
+    let state: AlarmState = createInitialAlarmState()
+    const history: MacMetricsSample[] = []
+    const baseMs = Date.UTC(2026, 11, 25, 0, 0, 0)
+    const push = (overrides: Partial<MacMetricsSample>, offsetMin: number) => {
+      const s = makeSample({ ...overrides, ts: new Date(baseMs + offsetMin * 60_000).toISOString() })
+      history.push(s)
+      const res = runAlarmTick(s, history, state, DEFAULT_CONFIG)
+      state = res.nextState
+      return res
+    }
+    const jitter = { ping_macmini: { avg: 30, max: 150, mdev: 46, loss: 0 } }
+
+    // 0-2 min: 首次触发 R1 → 入队 1 条 active 推送
+    push(jitter, 0)
+    push(jitter, 1)
+    push(jitter, 2)
+    expect(state.pending.length).toBe(1)
+    state.pending = []
+
+    // 3 min: 恢复 → 入队 1 条 recovered 推送
+    push({}, 3)
+    expect(state.pending.length).toBe(1)
+    state.pending = []
+
+    // 5-7 min (距首次仅 5min): 再次触发 R1 → 二次真实故障必须推送，不能把用户留在"已恢复"状态
+    push(jitter, 5)
+    push(jitter, 6)
+    push(jitter, 7)
+    expect(state.activeAlarms.has("R1_lan_jitter")).toBe(true)
+    expect(state.pending.length).toBe(1)
+  })
+})

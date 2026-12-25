@@ -302,8 +302,11 @@ describe("parseLiveFeed", () => {
     expect(feed[0].bar.equity).toBe(852.63)
   })
 
-  it("ignores unparseable lines instead of throwing", () => {
-    expect(() => parseLiveFeed("not json\n{}\n")).not.toThrow()
+  it("ignores unparseable lines and non-array rows instead of throwing", () => {
+    expect(() =>
+      parseLiveFeed(`not json\n{}\n${JSON.stringify({ t: "2026-08-06T07:20:00Z", rows: "oops" })}\n`)
+    ).not.toThrow()
+    expect(parseLiveFeed(`${JSON.stringify({ t: "2026-08-06T07:20:00Z", rows: "oops" })}\n`)).toEqual([])
   })
 })
 
@@ -348,10 +351,16 @@ describe("parseEntryAnalysis", () => {
     expect(e.pullback.alreadyBroken).toBe(1)
   })
 
-  it("returns null for junk instead of throwing", () => {
+  it("returns null for junk and filters null feature items instead of throwing", () => {
     expect(parseEntryAnalysis(null)).toBeNull()
     expect(parseEntryAnalysis({})).toBeNull()
     expect(parseEntryAnalysis({ features: "nope" })).toBeNull()
+    const withNullFeat = parseEntryAnalysis({
+      ...raw,
+      features: [null, "bad", { key: "ret30", label: "L", real: 1, base: 0, z: 2 }],
+    })
+    expect(withNullFeat?.features).toHaveLength(1)
+    expect(withNullFeat?.features[0].key).toBe("ret30")
   })
 
   it("carries the tick block through, including the measured broker spread", () => {

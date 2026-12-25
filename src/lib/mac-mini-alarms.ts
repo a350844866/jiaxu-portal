@@ -63,6 +63,8 @@ export interface AlarmIncident {
 export interface AlarmState {
   /** 当前活跃告警: ruleId → 进入时间 + 最后推送时间 */
   activeAlarms: Map<RuleId, { since: string; lastSent: string }>
+  /** 各规则最近一次推送 active 告警的时间戳（ms），配合 COOLDOWN_MS 防抖动刷屏 */
+  lastNotifiedMs?: Map<RuleId, number>
   /** R4: comm key → 样本历史 (ts ms / pid / pcpu) */
   pidHistory: Map<string, Array<{ tsMs: number; pid: number; pcpu: number }>>
   /** 上一次 sample 的 mac_uptime_sec, 用于 reboot 检测 */
@@ -72,12 +74,13 @@ export interface AlarmState {
   /** 路由器对照异常状态 */
   routerDegraded: boolean
   /** 待发 TG 消息队列 */
-  pending: Array<{ text: string; ts: string }>
+  pending: Array<{ text: string; ts: string; retries?: number }>
 }
 
 export function createInitialAlarmState(): AlarmState {
   return {
     activeAlarms: new Map(),
+    lastNotifiedMs: new Map(),
     pidHistory: new Map(),
     lastUptimeSec: null,
     r4SilencedUntilMs: 0,
@@ -105,13 +108,14 @@ function procKey(proc: ProcInfo): string {
   return firstToken
 }
 
-/** R0: SSH 或 ping 全断, 持续 2-3 tick, 且 router 正常 */
+/** R0: SSH 或 ping 全断, 持续 2-3 tick, 且 router 正常（排除探针自身失败 probeError） */
 function checkR0(history: MacMetricsSample[]): boolean {
   if (history.length < R0_TICKS) return false
   const last = history.slice(-R0_TICKS)
   return last.every(
     (s) =>
-      (s.ssh_ok === false || s.ping_macmini.loss >= 100) &&
+      (s.ssh_ok === false || (!s.ping_macmini.probeError && s.ping_macmini.loss >= 100)) &&
+      !s.ping_router.probeError &&
       s.ping_router.loss === ROUTER_LOSS_OK &&
       (s.ping_router.mdev === null || s.ping_router.mdev <= ROUTER_MDEV_OK),
   )
@@ -146,13 +150,16 @@ function checkR2(history: MacMetricsSample[]): boolean {
 function checkR3(history: MacMetricsSample[]): { triggered: boolean; proc?: ProcInfo } {
   if (history.length < R3_TICKS) return { triggered: false }
   const last = history.slice(-R3_TICKS)
-  // 找出每个样本里 pcpu>80 的所有 proc, 看是否有同 procKey 持续 R3_TICKS 次都出现
+  // 找出每个样本里 pcpu>80 的所有 proc, 同 tick 内同 procKey 去重（防多 worker 进程双计）
   const counts = new Map<string, { count: number; latest: ProcInfo }>()
   for (const s of last) {
     if (!s.top_proc) continue
+    const seenInTick = new Set<string>()
     for (const p of s.top_proc) {
       if (p.pcpu > R3_PCPU) {
         const key = procKey(p)
+        if (seenInTick.has(key)) continue
+        seenInTick.add(key)
         const prev = counts.get(key)
         counts.set(key, { count: (prev?.count ?? 0) + 1, latest: p })
       }
@@ -282,22 +289,27 @@ async function sendTg(text: string, config: AlarmConfig): Promise<{ ok: boolean;
   const url = `https://api.telegram.org/bot${config.tgBotToken}/sendMessage`
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, 2000))
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 5000)
     try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 5000)
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ chat_id: config.tgChatId, text }),
         signal: controller.signal,
       })
-      clearTimeout(timer)
-      if (res.ok) return { ok: true, error: null }
+      if (res.ok) {
+        await res.body?.cancel().catch(() => {})
+        return { ok: true, error: null }
+      }
+      // Keep abort deadline active through body read and cap error snippet
       const errText = await res.text().catch(() => "<no body>")
       if (attempt === 2) return { ok: false, error: `HTTP ${res.status}: ${errText.substring(0, 100)}` }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       if (attempt === 2) return { ok: false, error: msg.substring(0, 100) }
+    } finally {
+      clearTimeout(timer)
     }
   }
   return { ok: false, error: "exhausted retries" }
@@ -316,6 +328,7 @@ export function runAlarmTick(
   // Clone state (shallow + new collections)
   const next: AlarmState = {
     activeAlarms: new Map(prev.activeAlarms),
+    lastNotifiedMs: new Map(prev.lastNotifiedMs ?? []),
     pidHistory: new Map(),
     lastUptimeSec: prev.lastUptimeSec,
     r4SilencedUntilMs: prev.r4SilencedUntilMs,
@@ -380,10 +393,17 @@ export function runAlarmTick(
     })
   }
 
-  // 合并 transitions 成 TG 消息 (P1-7)
+  // 合并 transitions 成 TG 消息 (P1-7)：按设计文档 §4.4.3 #5，
+  // 状态跃迁（inactive→active 与 active→recovered）始终推送，不因冷却期把新故障永久静默；
+  // lastNotifiedMs 仍按规则/router_degraded 独立记录，供后续活跃期提醒节流使用。
   let notifySucceeded = false
   let notifyError: string | null = null
+  const sampleMs = Date.parse(sample.ts)
+  const nowMs = Number.isFinite(sampleMs) ? sampleMs : Date.now()
   const activeTransitions = transitions.filter((t) => t.transition === "active")
+  for (const t of activeTransitions) {
+    next.lastNotifiedMs?.set(t.rule, nowMs)
+  }
   const recoveredTransitions = transitions.filter((t) => t.transition === "recovered")
 
   const enqueueMessage = (transitions: AlarmIncident[]) => {

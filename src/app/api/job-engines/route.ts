@@ -7,6 +7,7 @@
 import { NextResponse } from "next/server"
 import { loadState, saveChanges } from "@/lib/job-engines"
 import { validateChanges } from "@/lib/job-engines-pure"
+import { assertSameOriginWrite, readTextBounded } from "@/lib/request-security"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -25,15 +26,13 @@ export async function GET() {
 
 export async function PUT(req: Request) {
   // 会话 cookie 会被浏览器自动带上：只收同源发来的 JSON，别的站点的表单 / 跨域请求到不了写文件这一步
-  if (!(req.headers.get("content-type") ?? "").startsWith("application/json")) return json({ error: "只收 JSON" }, 415)
-  const site = req.headers.get("sec-fetch-site")
-  if (site && site !== "same-origin") return json({ error: "只收同源请求" }, 403)
-  if (Number(req.headers.get("content-length") ?? "0") > MAX_BODY_BYTES) return json({ error: "请求体过大" }, 413)
-  const raw = await req.text()
-  if (Buffer.byteLength(raw, "utf8") > MAX_BODY_BYTES) return json({ error: "请求体过大" }, 413)
+  const originErr = assertSameOriginWrite(req, { requireJson: true })
+  if (originErr) return originErr
+  const bodyRes = await readTextBounded(req, MAX_BODY_BYTES)
+  if (!bodyRes.ok) return json({ error: "请求体过大" }, 413)
   let body: { engines?: unknown; base_revision?: unknown }
   try {
-    body = JSON.parse(raw)
+    body = JSON.parse(bodyRes.text)
   } catch {
     return json({ error: "请求体不是合法 JSON" }, 400)
   }
@@ -42,7 +41,10 @@ export async function PUT(req: Request) {
     const state = await loadState()
     const v = validateChanges(state.jobs, state.engines, body.engines)
     if (!v.ok) return json({ error: v.error }, 400)
-    if ((await saveChanges(v.changes, body.base_revision)) === "conflict") return json({ error: "配置刚被别处改过，已重新加载", state }, 409)
+    if ((await saveChanges(v.changes, body.base_revision)) === "conflict") {
+      // 409 返回最新盘上状态，避免把冲突前的旧 state 回给前端
+      return json({ error: "配置刚被别处改过，已重新加载", state: await loadState() }, 409)
+    }
     return json(await loadState())
   } catch (e) {
     return json({ error: `保存失败：${msg(e)}` }, 500)

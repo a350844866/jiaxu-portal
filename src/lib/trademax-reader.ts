@@ -186,14 +186,25 @@ export async function readTradeMaxSnapshot(slug?: string): Promise<TradeMaxSnaps
   const liveText = await readText(acct, "live.jsonl")
   const entry = parseEntryAnalysis(await readJson(acct, "entry-analysis.json"))
 
+  const parseFiniteNum = (v: unknown): number | null => {
+    if (typeof v === "number") return Number.isFinite(v) ? v : null
+    if (typeof v === "string") {
+      const cleaned = v.replace(/[\s,]+/g, "")
+      if (!cleaned) return null
+      const n = Number(cleaned)
+      return Number.isFinite(n) ? n : null
+    }
+    return null
+  }
   const depositOp = accountMeta?.balance_ops?.[0] ?? null
-  const deposit = accountMeta?.summary?.deposit
-    ?? (depositOp ? Number(depositOp.amount) : 0)
-    ?? 0
+  const summaryDeposit = parseFiniteNum(accountMeta?.summary?.deposit)
+  const opDeposit = parseFiniteNum(depositOp?.amount)
+  const deposit = summaryDeposit ?? opDeposit ?? 0
 
   const bar = status?.account ? parseAccountBar(status.account) : { balance: null, equity: null, freeMargin: null }
   const heartbeat = status?.heartbeat ?? null
-  const ageSeconds = heartbeat ? Math.max(0, Math.round((Date.now() - Date.parse(heartbeat)) / 1000)) : null
+  const hbMs = heartbeat ? Date.parse(heartbeat) : NaN
+  const ageSeconds = Number.isFinite(hbMs) ? Math.max(0, Math.round((Date.now() - hbMs) / 1000)) : null
 
   const live = liveText ? parseLiveFeed(liveText) : []
   const openPositions = live.length ? live[0].positions : []

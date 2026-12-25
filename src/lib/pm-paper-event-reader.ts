@@ -92,7 +92,10 @@ async function readJsonlTail(file: string): Promise<Record<string, unknown>[]> {
   const out: Record<string, unknown>[] = []
   for (const line of lines.slice(-MAX_JSONL_LINES)) {
     try {
-      out.push(JSON.parse(line) as Record<string, unknown>)
+      const parsed = JSON.parse(line)
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        out.push(parsed as Record<string, unknown>)
+      }
     } catch {
       // torn tail line while a writer appends — skip, next refresh sees it whole
     }
@@ -199,27 +202,34 @@ export async function readEventLane(): Promise<EventLaneView> {
   }
 
   const questionByMarket = new Map<string, string>()
-  for (const m of universe?.markets ?? []) {
-    if (m.id && m.question) questionByMarket.set(String(m.id), m.question)
+  if (Array.isArray(universe?.markets)) {
+    for (const m of universe.markets) {
+      if (m && typeof m === "object" && m.id && typeof m.question === "string") {
+        questionByMarket.set(String(m.id), m.question)
+      }
+    }
   }
 
   const positions: EventPositionRow[] = Object.values(shadowState?.positions ?? {})
-    .filter((p): p is ShadowPos => Boolean(p && p.prediction_id))
+    .filter((p): p is ShadowPos => Boolean(p && typeof p === "object" && p.prediction_id))
     .sort((a, b) => (b.t0 ?? 0) - (a.t0 ?? 0))
     .slice(0, 20)
     .map((p) => {
       const legs: Record<string, EventLegView> = {}
-      for (const [name, leg] of Object.entries(p.legs ?? {})) {
-        legs[name] = { status: leg.status ?? "?", fillPx: leg.fill_px ?? null }
+      const rawLegs = p.legs && typeof p.legs === "object" ? p.legs : {}
+      for (const [name, leg] of Object.entries(rawLegs)) {
+        if (!leg || typeof leg !== "object") continue
+        const fillPx = typeof leg.fill_px === "number" && Number.isFinite(leg.fill_px) ? leg.fill_px : null
+        legs[name] = { status: typeof leg.status === "string" ? leg.status : "?", fillPx }
       }
       return {
         predictionId: p.prediction_id as string,
         marketQuestion: questionByMarket.get(String(p.market_id)) ?? null,
         side: p.side ?? "YES",
-        p: p.p ?? 0,
-        execMid: p.snap0?.mid ?? null,
+        p: typeof p.p === "number" && Number.isFinite(p.p) ? p.p : 0,
+        execMid: typeof p.snap0?.mid === "number" && Number.isFinite(p.snap0.mid) ? p.snap0.mid : null,
         latencyOk: Boolean(p.latency_ok),
-        t0: p.t0 ?? 0,
+        t0: typeof p.t0 === "number" && Number.isFinite(p.t0) ? p.t0 : 0,
         legs,
         mtm6h: legMtm(p.legs?.taker0, p.marks?.mtm6h),
         mtm24h: legMtm(p.legs?.taker0, p.marks?.mtm24h),
@@ -229,9 +239,29 @@ export async function readEventLane(): Promise<EventLaneView> {
 
   const paired: EventLaneView["paired"] = {}
   for (const [subset, blocks] of Object.entries(summary?.paired ?? {})) {
+    if (!blocks || typeof blocks !== "object" || Array.isArray(blocks)) continue
     paired[subset] = {}
     for (const [endpoint, b] of Object.entries(blocks)) {
-      paired[subset][endpoint] = { n: b.n, mean: b.mean, ci95: b.ci95_cluster ?? null }
+      if (!b || typeof b !== "object" || Array.isArray(b)) continue
+      if (typeof b.n !== "number" || !Number.isFinite(b.n) || typeof b.mean !== "number" || !Number.isFinite(b.mean)) {
+        continue
+      }
+      let ci95: [number, number] | null = null
+      if (b.ci95_cluster != null) {
+        if (
+          Array.isArray(b.ci95_cluster) &&
+          b.ci95_cluster.length === 2 &&
+          typeof b.ci95_cluster[0] === "number" &&
+          Number.isFinite(b.ci95_cluster[0]) &&
+          typeof b.ci95_cluster[1] === "number" &&
+          Number.isFinite(b.ci95_cluster[1])
+        ) {
+          ci95 = [b.ci95_cluster[0], b.ci95_cluster[1]]
+        } else {
+          continue
+        }
+      }
+      paired[subset][endpoint] = { n: b.n, mean: b.mean, ci95 }
     }
   }
 
@@ -253,9 +283,14 @@ export async function readEventLane(): Promise<EventLaneView> {
     funnelToday,
     positions,
     paired,
-    settled: summary?.settled
-      ? { n: summary.settled.n, taker0PnlSum: summary.settled.taker0_pnl_sum }
-      : null,
+    settled:
+      summary?.settled &&
+      typeof summary.settled.n === "number" &&
+      Number.isFinite(summary.settled.n) &&
+      typeof summary.settled.taker0_pnl_sum === "number" &&
+      Number.isFinite(summary.settled.taker0_pnl_sum)
+        ? { n: summary.settled.n, taker0PnlSum: summary.settled.taker0_pnl_sum }
+        : null,
     predictionsCount: predictions.length,
   }
 }

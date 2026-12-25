@@ -75,6 +75,8 @@ interface CollectorRuntime {
   collectorLag: number
   lastNotifyError: string | null
   pendingNotifications: number
+  pendingQueue: Array<{ text: string; ts: string; retries?: number }>
+  flushingNotifications: boolean
   inFlightTick: Promise<void> | null
   alarmState: AlarmState
   intervalHandle: NodeJS.Timeout | null
@@ -93,6 +95,8 @@ function rt(): CollectorRuntime {
       collectorLag: 0,
       lastNotifyError: null,
       pendingNotifications: 0,
+      pendingQueue: [],
+      flushingNotifications: false,
       inFlightTick: null,
       alarmState: createInitialAlarmState(),
       intervalHandle: null,
@@ -126,10 +130,17 @@ async function pingHost(host: string, signal: AbortSignal): Promise<PingResult> 
       signal,
     })
     return parsePing(stdout)
-  } catch {
-    // 探针没跑成 ≠ 网络 100% 丢包。
-    // 注意 collectSample 里三路(两个 ping + ssh)共用同一个 10s AbortController,
-    // 任一路拖到死线会把两个 ping 一起 abort → 两个目标同时"100% 丢包"。
+  } catch (e) {
+    // iputils ping exits with code 1 when 100% packet loss occurs (0 replies received).
+    // Distinguish a completed exit-1 probe with valid loss summary (real 100% loss!) from
+    // aborted/timeout/exec failures (probeError=true).
+    const err = e as { code?: unknown; killed?: boolean; stdout?: unknown }
+    if (!signal.aborted && !err?.killed && err?.code === 1 && typeof err.stdout === "string") {
+      const parsed = parsePing(err.stdout)
+      if (!parsed.probeError) {
+        return parsed
+      }
+    }
     return { avg: null, max: null, mdev: null, loss: 100, probeError: true }
   }
 }
@@ -226,16 +237,53 @@ async function tick(): Promise<void> {
           tgBotToken: process.env.PORTAL_TG_BOT_TOKEN || "",
           tgChatId: process.env.PORTAL_TG_CHAT_ID || "",
         }
+        const prevPendingLen = s.alarmState.pending.length
         const result = runAlarmTick(sample, s.ring, s.alarmState, config)
+        // 把新产生的告警移交到 runtime 串行队列，避免下个 tick 替换 alarmState 时丢失正在发送/重试的消息
+        const newlyQueued = result.nextState.pending.slice(prevPendingLen)
+        result.nextState.pending = []
         s.alarmState = result.nextState
-        s.pendingNotifications = result.pendingCount
+        const inFlightReserve = s.flushingNotifications ? 1 : 0
+        for (const msg of newlyQueued) {
+          if (s.pendingQueue.length + inFlightReserve < 10) {
+            s.pendingQueue.push(msg)
+          } else {
+            s.lastNotifyError = "TG notification queue full (dropped alert)"
+            console.warn("[mac-mini-collector] pendingQueue full, dropped TG alert")
+          }
+        }
+        s.pendingNotifications = s.pendingQueue.length
 
-        // fire-and-forget flush pending notifications
-        if (s.alarmState.pending.length > 0) {
-          void flushPendingNotifications(s.alarmState, config).then((r) => {
-            s.lastNotifyError = r.lastError
-            s.pendingNotifications = s.alarmState.pending.length
-          })
+        if (s.pendingQueue.length > 0 && !s.flushingNotifications) {
+          s.flushingNotifications = true
+          const drain = async () => {
+            try {
+              // 按文档契约 FIFO 逐条发送：失败放回队头保序，单条最多跨 2 轮（首次 + 下一 tick 重试 1 次）后记录 lastNotifyError 并推进
+              while (s.pendingQueue.length > 0) {
+                const head = s.pendingQueue.shift()!
+                const holder: AlarmState = { ...s.alarmState, pending: [head] }
+                const r = await flushPendingNotifications(holder, config)
+                s.lastNotifyError = r.lastError
+                if (r.failed > 0) {
+                  for (const retryMsg of holder.pending) {
+                    const nextRetries = (retryMsg.retries ?? 0) + 1
+                    if (nextRetries < 2) {
+                      s.pendingQueue.unshift({ ...retryMsg, retries: nextRetries })
+                    } else {
+                      console.warn(`[mac-mini-collector] dropping TG alert after ${nextRetries} failed ticks: ${r.lastError}`)
+                    }
+                  }
+                  s.pendingNotifications = s.pendingQueue.length
+                  break // 本轮 TG 失败则等下个 tick 再试，避免紧密重试风暴且严格保序
+                }
+                s.pendingNotifications = s.pendingQueue.length
+              }
+            } finally {
+              s.flushingNotifications = false
+              s.pendingNotifications = s.pendingQueue.length
+            }
+          }
+          void drain()
         }
       }
     } catch (e) {

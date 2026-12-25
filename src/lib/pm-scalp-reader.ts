@@ -149,6 +149,17 @@ interface LedgerEntry {
   exec?: number
 }
 
+function strictNum(v: unknown): number | null {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null
+  if (typeof v === "string") {
+    const trimmed = v.trim()
+    if (!trimmed) return null
+    const n = Number(trimmed)
+    return Number.isFinite(n) ? n : null
+  }
+  return null
+}
+
 interface LedgerSettle {
   type: "settle"
   w: number
@@ -157,8 +168,8 @@ interface LedgerSettle {
   pnl: number
 }
 
-async function readLedger(): Promise<{ entries: LedgerEntry[]; settles: LedgerSettle[] }> {
-  const entries: LedgerEntry[] = []
+async function readLedger(): Promise<{ entries: Array<LedgerEntry & { isSettled?: boolean }>; settles: LedgerSettle[] }> {
+  const entries: Array<LedgerEntry & { isSettled?: boolean }> = []
   const settles: LedgerSettle[] = []
   try {
     const raw = await fs.readFile(path.join(scalpDir(), "paper", "trades.jsonl"), "utf8")
@@ -166,20 +177,37 @@ async function readLedger(): Promise<{ entries: LedgerEntry[]; settles: LedgerSe
       if (!line.trim()) continue
       try {
         const d = JSON.parse(line)
+        if (!d || typeof d !== "object") continue
         if (d.exec === 5 && d.type === "entry") {
           // v5 tick 纪元:行内含结算(settle 字段),nofill/unusable 没有 px/sh —
           // 只把 settled(成 entry+settle 对)与 pending(成 open entry,px=限价)
-          // 映射进 v4 页面契约;nofill/unusable_window 不是持仓,跳过
+          // 映射进 v4 页面契约;校验数值有限性防单条脏行毒化总 PnL 为 NaN
           if (d.settle === "settled") {
+            const px = strictNum(d.px)
+            const sh = strictNum(d.sh)
+            const fee = strictNum(d.fee)
+            const net = strictNum(d.net)
+            if (px === null || sh === null || fee === null || net === null || typeof d.won !== "boolean") continue
             entries.push({ type: "entry", w: d.w, v: d.v, side_up: d.side_up,
-              px: d.px, sh: d.sh, fee: d.fee, s: d.s, exec: 5 })
-            settles.push({ type: "settle", w: d.w, v: d.v, won: d.won, pnl: d.net })
+              px, sh, fee, s: d.s, exec: 5, isSettled: true })
+            settles.push({ type: "settle", w: d.w, v: d.v, won: d.won, pnl: net })
           } else if (d.settle === "pending") {
+            const limitPx = strictNum(d.limit)
+            if (limitPx === null) continue
             entries.push({ type: "entry", w: d.w, v: d.v, side_up: d.side_up,
-              px: d.limit, sh: 5, fee: 0, s: d.s, exec: 5 })
+              px: limitPx, sh: 5, fee: 0, s: d.s, exec: 5, isSettled: false })
           }
-        } else if (d.type === "entry") entries.push(d)
-        else if (d.type === "settle") settles.push(d)
+        } else if (d.type === "entry") {
+          const px = strictNum(d.px)
+          const sh = strictNum(d.sh)
+          const fee = strictNum(d.fee) ?? 0
+          if (px === null || sh === null) continue
+          entries.push({ ...d, px, sh, fee })
+        } else if (d.type === "settle") {
+          const pnl = strictNum(d.pnl)
+          if (pnl === null || typeof d.won !== "boolean") continue
+          settles.push({ ...d, pnl, won: d.won })
+        }
       } catch {
         /* skip malformed line */
       }
@@ -211,16 +239,20 @@ async function readLatestWindow(): Promise<{
     for (let i = lines.length - 1; i >= 0; i--) {
       try {
         const row = JSON.parse(lines[i])
-        if (row.t == null) continue
-        const dataAgeSeconds = Math.max(0, Math.round(Date.now() / 1000 - row.t / 1000))
+        const tVal = strictNum(row?.t)
+        if (tVal === null || tVal <= 0) continue
+        const dataAgeSeconds = Math.max(0, Math.round(Date.now() / 1000 - tVal / 1000))
         let basis: PmScalpSnapshot["basis"] = null
-        if (row.cl != null && row.btc_b != null && row.btc_a != null) {
-          const btcMid = (row.btc_b + row.btc_a) / 2
+        const cl = strictNum(row.cl)
+        const btcB = strictNum(row.btc_b)
+        const btcA = strictNum(row.btc_a)
+        if (cl !== null && cl > 0 && btcB !== null && btcB > 0 && btcA !== null && btcA > 0) {
+          const btcMid = (btcB + btcA) / 2
           basis = {
-            cl: row.cl,
+            cl,
             btc: btcMid,
-            usd: btcMid - row.cl,
-            bps: ((btcMid - row.cl) / row.cl) * 1e4,
+            usd: btcMid - cl,
+            bps: ((btcMid - cl) / cl) * 1e4,
           }
         }
         return { dataAgeSeconds, windowsRecorded: files.length, basis }
@@ -236,16 +268,24 @@ async function readLatestWindow(): Promise<{
 
 async function readHeartbeat(): Promise<number | null> {
   // v5: papertrader(与其 heartbeat 文件)已退役 — 活性 = 最新关窗工件 mtime
-  // (cron runner 每 2min 扫,健康时新工件滞后关窗 <5min)
+  // (cron runner 每 2min 扫,健康时新工件滞后关窗 <5min)。按文件名降序仅 stat 最新 20 个，
+  // 避免全目录数千文件串行 stat 阻塞事件循环。
   try {
     const dir = path.join(scalpDir(), "paper", "windows-v5")
-    const files = (await fs.readdir(dir)).filter((f) => f.endsWith(".v5.json"))
+    const files = (await fs.readdir(dir))
+      .filter((f) => f.endsWith(".v5.json"))
+      .sort()
+      .reverse()
     if (files.length === 0) return null
+    const sample = files.slice(0, 20)
+    const stats = await Promise.all(
+      sample.map((f) => fs.stat(path.join(dir, f)).catch(() => null))
+    )
     let newest = 0
-    for (const f of files) {
-      const st = await fs.stat(path.join(dir, f))
-      if (st.mtimeMs > newest) newest = st.mtimeMs
+    for (const st of stats) {
+      if (st && st.mtimeMs > newest) newest = st.mtimeMs
     }
+    if (newest === 0) return null
     return Math.max(0, Math.round((Date.now() - newest) / 1000))
   } catch {
     return null
@@ -282,11 +322,16 @@ export async function readPmScalpSnapshot(): Promise<PmScalpSnapshot> {
 
   const openEntries: PmScalpTradeRow[] = []
   const settledRows: PmScalpTradeRow[] = []
-  const seenEntry = new Set<string>()
+  // 同一 (w, v) 在追加日志里可能先写 pending 再写 settled：仅允许 settled 行覆盖既有记录，绝不被滞后 pending 反向覆盖
+  const entryByKey = new Map<string, LedgerEntry & { isSettled?: boolean }>()
   for (const e of entries) {
     const entryKey = `${e.w}:${e.v}`
-    if (seenEntry.has(entryKey)) continue
-    seenEntry.add(entryKey)
+    const prev = entryByKey.get(entryKey)
+    if (!prev || e.isSettled === true || (!prev.isSettled && e.isSettled !== false)) {
+      entryByKey.set(entryKey, e)
+    }
+  }
+  for (const e of entryByKey.values()) {
     const stat =
       byVariant.get(e.v) ??
       ({ id: e.v, label: e.v, mode: "?", settled: 0, wins: 0, winrate: null, pnl: 0, avgPerTrade: null, settledCost: 0, roiOnCost: null, open: 0, v3: emptyEra() } as PmScalpVariantStat)

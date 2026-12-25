@@ -143,6 +143,11 @@ export async function verifySessionToken(token: string): Promise<boolean> {
   }
 }
 
+export async function getJwtSecret(): Promise<string | null> {
+  const config = await getConfig()
+  return config?.jwtSecret ?? null
+}
+
 export function generateJwtSecret(): string {
   return randomBytes(32).toString("base64url")
 }

@@ -3,6 +3,7 @@
 import { Suspense, useState } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
 import { Shield, Loader2, Eye, EyeOff } from "lucide-react"
+import { safeRedirectHref } from "@/lib/redirect-safe"
 
 function LoginForm() {
   const router = useRouter()
@@ -30,16 +31,13 @@ function LoginForm() {
         setError(data.error || "登录失败")
         return
       }
-      // Redirect back to original URL if provided (only allow same base domain)
-      if (redirectTo) {
-        try {
-          const url = new URL(redirectTo)
-          const baseDomain = window.location.hostname.split(".").slice(-2).join(".")
-          if (url.hostname.endsWith(baseDomain)) {
-            window.location.href = redirectTo
-            return
-          }
-        } catch { /* invalid URL, fall through */ }
+      // Redirect back to original URL if provided (strict scheme + same base domain check)
+      const safeHref = redirectTo
+        ? safeRedirectHref(redirectTo, window.location.hostname, window.location.protocol)
+        : null
+      if (safeHref) {
+        window.location.href = safeHref
+        return
       }
       router.push("/")
     } catch {

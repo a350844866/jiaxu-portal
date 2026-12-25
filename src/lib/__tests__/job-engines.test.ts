@@ -58,7 +58,7 @@ describe("job-engines 接口", () => {
   let dir: string
   const file = () => path.join(dir, "engines.json")
   const put = (body: unknown, headers: Record<string, string> = {}) =>
-    PUT(new Request("http://x/api/job-engines", { method: "PUT", headers: { "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) }))
+    PUT(new Request("http://x/api/job-engines", { method: "PUT", headers: { "content-type": "application/json", origin: "http://x", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) }))
   beforeEach(async () => {
     dir = await fs.mkdtemp(path.join(os.tmpdir(), "je-"))
     await fs.writeFile(path.join(dir, "jobs.json"), CATALOG)

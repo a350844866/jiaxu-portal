@@ -10,10 +10,16 @@ import {
   sessionCookieOptions,
   clientIp,
 } from "@/lib/auth"
+import { assertSameOriginWrite, readTextBounded } from "@/lib/request-security"
 
 export const dynamic = "force-dynamic"
 
+const MAX_BODY_BYTES = 8 * 1024
+
 export async function POST(request: NextRequest) {
+  const originErr = assertSameOriginWrite(request, { requireJson: true })
+  if (originErr) return originErr
+
   // 不可伪造的真实来源 IP(X-Real-IP 优先),否则限流可被轮换最左 XFF 绕过
   const ip = clientIp(request.headers.get("x-real-ip"), request.headers.get("x-forwarded-for"))
 
@@ -32,8 +38,18 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "请先完成初始设置" }, { status: 400 })
   }
 
-  const body = await request.json()
-  const { password, totp } = body as { password: string; totp: string }
+  const bodyRes = await readTextBounded(request, MAX_BODY_BYTES)
+  if (!bodyRes.ok) {
+    return NextResponse.json({ error: bodyRes.error }, { status: bodyRes.status })
+  }
+  let body: { password?: unknown; totp?: unknown }
+  try {
+    body = JSON.parse(bodyRes.text)
+  } catch {
+    return NextResponse.json({ error: "请求体不是合法 JSON" }, { status: 400 })
+  }
+  const password = typeof body?.password === "string" ? body.password : ""
+  const totp = typeof body?.totp === "string" ? body.totp : ""
 
   if (!password || !totp) {
     return NextResponse.json({ error: "密码和验证码不能为空" }, { status: 400 })

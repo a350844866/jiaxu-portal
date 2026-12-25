@@ -185,13 +185,40 @@ describe("checkAllServices 的 skipTls", () => {
 })
 
 describe("nacos 透传", () => {
-  it("自签 https 后端可达(含流式 POST body),且不碰环境变量", async () => {
+  it("自签 https 后端可达(含流式 POST body),校验登录与同源,且不碰环境变量", async () => {
     vi.resetModules()
     vi.stubEnv("NACOS_BACKEND_URL", base)
+    const fs = await import("node:fs/promises")
+    const os = await import("node:os")
+    const path = await import("node:path")
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nacos-auth-"))
+    const cfgPath = path.join(tmpDir, "config.json")
+    vi.stubEnv("AUTH_DIR", tmpDir)
     try {
+      const { NextRequest } = await import("next/server")
+      const { createSessionToken, COOKIE_NAME } = await import("@/lib/auth")
+      const cfg = { passwordHash: "x", totpSecret: "y", jwtSecret: "test-jwt-secret-nacos-32-bytes!!" }
+      await fs.writeFile(cfgPath, JSON.stringify(cfg))
+      const token = await createSessionToken(cfg)
+
       const { POST } = await import("@/app/nacos/[[...path]]/route")
-      const req = new Request("https://portal.example/nacos/echo?x=1", {
+      // 未登录必须 401
+      const unauth = await POST(
+        new NextRequest("https://portal.example/nacos/echo?x=1", {
+          method: "POST",
+          headers: { host: "portal.example", origin: "https://portal.example" },
+          body: "hello",
+        })
+      )
+      expect(unauth.status).toBe(401)
+
+      const req = new NextRequest("https://portal.example/nacos/echo?x=1", {
         method: "POST",
+        headers: {
+          host: "portal.example",
+          origin: "https://portal.example",
+          cookie: `${COOKIE_NAME}=${token}; other=1`,
+        },
         body: "hello",
       })
       const { result: res, touched } = await withEnvSpy(() => POST(req))
@@ -201,6 +228,7 @@ describe("nacos 透传", () => {
       expect(touched.filter((t) => t !== "get")).toEqual([])
     } finally {
       vi.unstubAllEnvs()
+      await fs.rm(tmpDir, { recursive: true, force: true })
     }
   })
 })

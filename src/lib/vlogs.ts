@@ -14,27 +14,55 @@ import {
 } from "./vlogs-pure"
 import { aggregateFeErrors, buildFeErrorsLogsQL, type FeErrorSummary } from "./fe-errors-pure"
 
+const VLOGS_TIMEOUT_MS = 20_000
+const VLOGS_MAX_BYTES = 20 * 1024 * 1024
+
 async function vlogsFetch(query: string): Promise<string> {
   const base = process.env.VLOGS_BASE_URL
   if (!base) throw new VlogsError("missingEnv", "VLOGS_BASE_URL 未配置")
   const url = `${base}/select/logsql/query?query=${encodeURIComponent(query)}&limit=5000`
   const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), 20000)
-  let res: Response
+  const timer = setTimeout(() => ctrl.abort(), VLOGS_TIMEOUT_MS)
   try {
-    res = await fetch(url, { signal: ctrl.signal, cache: "no-store" })
-  } catch (e) {
-    throw new VlogsError("timeout", String(e))
+    let res: Response
+    try {
+      res = await fetch(url, { signal: ctrl.signal, cache: "no-store" })
+    } catch (e) {
+      throw new VlogsError("timeout", String(e))
+    }
+    if (!res.ok) {
+      res.body?.cancel().catch(() => {})
+      throw new VlogsError(
+        res.status === 403 ? "forbidden" : "badStatus",
+        `vlogs ${res.status}`
+      )
+    }
+    if (!res.body) return ""
+    const reader = res.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        total += value.byteLength
+        if (total > VLOGS_MAX_BYTES) {
+          await reader.cancel().catch(() => {})
+          throw new VlogsError("badStatus", `vlogs response exceeded ${VLOGS_MAX_BYTES} bytes`)
+        }
+        chunks.push(value)
+      }
+    } catch (e) {
+      if (e instanceof VlogsError) throw e
+      throw new VlogsError("timeout", String(e))
+    } finally {
+      reader.releaseLock()
+    }
+    return Buffer.concat(chunks, total).toString("utf-8")
   } finally {
     clearTimeout(timer)
   }
-  if (!res.ok) {
-    throw new VlogsError(
-      res.status === 403 ? "forbidden" : "badStatus",
-      `vlogs ${res.status}`
-    )
-  }
-  return res.text()
 }
 
 export async function queryLogs(opts: {

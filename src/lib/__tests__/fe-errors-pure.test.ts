@@ -94,4 +94,12 @@ describe("aggregateFeErrors", () => {
     expect(s.top).toHaveLength(8)
     expect(s.top[0].count).toBe(12)
   })
+
+  it("非有限或超限 count 会被安全钳制，不污染 total", () => {
+    const huge = ndLine("2026-07-06T01:00:00Z", { ...EV, sig: "sigHuge", count: 1e12 })
+    const neg = ndLine("2026-07-06T01:00:00Z", { ...EV, sig: "sigNeg", count: -5 })
+    const s = aggregateFeErrors([huge, neg].join("\n"))
+    expect(Number.isFinite(s.total)).toBe(true)
+    expect(s.total).toBe(1_000_001)
+  })
 })
