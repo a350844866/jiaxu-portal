@@ -1,7 +1,7 @@
 /**
  * 定时任务引擎的读写接口。鉴权走 proxy.ts 全局会话门禁（同 surge-rules / claude-topics 写接口）。
  *   GET → EnginesState
- *   PUT → { engines: {<任务 id>: <引擎|off>}, base_revision }；版本对不上 409
+ *   PUT → { engines: {<任务 id>: <引擎|off|on>}, base_revision }（off / on 只管停用与启用）；版本对不上 409
  * 能写的只有「清单里的任务 → 清单允许的引擎」，写不进命令、路径或模型名。
  */
 import { NextResponse } from "next/server"
@@ -40,7 +40,7 @@ export async function PUT(req: Request) {
   if (typeof body?.base_revision !== "string") return json({ error: "缺 base_revision" }, 400)
   try {
     const state = await loadState()
-    const v = validateChanges(state.jobs, body.engines)
+    const v = validateChanges(state.jobs, state.engines, body.engines)
     if (!v.ok) return json({ error: v.error }, 400)
     if ((await saveChanges(v.changes, body.base_revision)) === "conflict") return json({ error: "配置刚被别处改过，已重新加载", state }, 409)
     return json(await loadState())

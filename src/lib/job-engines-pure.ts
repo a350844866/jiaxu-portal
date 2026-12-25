@@ -20,27 +20,50 @@ export interface EngineJob {
   note?: string
 }
 
-export interface LastRun {
-  ts: string
-  engine: string
-  ok: boolean
-  seconds: number
-  tokens: number | null
-  error: string
+/** 派单器 `refresh` 汇总的一个任务最近一次的情况（宿主 state/status.json，5 分钟一帧）；没登记过为空对象 */
+export interface JobStatus {
+  started?: number
+  ended?: number
+  engine?: string
+  state?: "running" | "ok" | "warn" | "bad" | "unknown" | "blocked"
+  text?: string
+  calls?: number
+  failed_calls?: number
+  error?: string
+  /** 有一次调用用时到了时限的 85% 以上 */
+  tight?: { seconds: number; limit: number }
+  missed?: string
 }
+
+export interface AgyShare {
+  used?: number
+  cap?: number
+  share?: number
+  account_used_pct?: number | null
+  /** 派单器自己的判定：true = agy 任务现在不派。卡片只转述，不另算一遍 */
+  blocked: boolean
+  resets_at?: string | null
+  error?: string
+}
+
+export interface EngineChange { ts: string; via: string; job: string; from: string; to: string }
 
 export interface EnginesState {
   jobs: EngineJob[]
+  /** 选的引擎；从没选过为 off。停用与否看 paused，两件事分开 */
   engines: Record<string, string>
+  paused: string[]
   revision: string
-  last: Record<string, LastRun>
-  /** agy 本周自己用了多少 token / 份额；读不到为 null */
-  agy: { used: number; cap: number; share: number; resets_at: string | null } | null
+  status: Record<string, JobStatus>
+  /** 状态快照的时间；读不到为 null */
+  status_at: string | null
+  agy: AgyShare | null
+  changes: EngineChange[]
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v)
 
-export function parseCatalog(raw: string): { jobs: EngineJob[]; cap: { share: number; capacity: number; group: string } | null } {
+export function parseCatalog(raw: string): { jobs: EngineJob[] } {
   const d: unknown = JSON.parse(raw)
   if (!isObj(d) || !Array.isArray(d.jobs)) throw new Error("任务清单格式不对")
   const jobs = d.jobs.map((j: unknown) => {
@@ -50,62 +73,117 @@ export function parseCatalog(raw: string): { jobs: EngineJob[]; cap: { share: nu
       allowed: j.allowed.map(String), weight: String(j.weight ?? ""), ...(typeof j.note === "string" ? { note: j.note } : {}),
     }
   })
-  const agy = isObj(d.engines) && isObj(d.engines.agy) ? d.engines.agy.weekly_cap : null
-  const cap = isObj(agy) && typeof agy.share_pct === "number" && typeof agy.capacity_tokens === "number"
-    ? { share: agy.share_pct, capacity: agy.capacity_tokens, group: String(agy.group ?? "") } : null
-  return { jobs, cap }
+  return { jobs }
 }
 
-/** 读配置。格式坏了要抛：不能当成「还没选过」，否则一保存就把真配置盖掉 */
-export function parseChoices(raw: string): Record<string, string> {
+export interface Choices { engines: Record<string, string>; paused: string[] }
+
+/** 读配置。格式坏了要抛：不能当成「还没选过」，否则一保存就把真配置盖掉。旧格式把停用写成引擎 off，照样认 */
+export function parseChoices(raw: string): Choices {
   const d: unknown = JSON.parse(raw)
   if (!isObj(d) || !isObj(d.engines)) throw new Error("引擎配置格式不对")
-  const out: Record<string, string> = {}
+  const p = d.paused === undefined ? [] : d.paused
+  if (!Array.isArray(p) || !p.every((x) => typeof x === "string")) throw new Error("引擎配置的 paused 不是任务名列表")
+  const engines: Record<string, string> = {}
+  const paused = new Set<string>(p)
   for (const [k, v] of Object.entries(d.engines)) {
     if (typeof v !== "string") throw new Error(`引擎配置里 ${k} 的值不对`)
-    out[k] = v
+    if (v === OFF) paused.add(k)
+    else engines[k] = v
   }
-  return out
+  return { engines, paused: [...paused].sort() }
 }
 
 export function effective(jobs: EngineJob[], choices: Record<string, string>): Record<string, string> {
   return Object.fromEntries(jobs.map((j) => [j.id, choices[j.id] ?? j.default]))
 }
 
-export function validateChanges(jobs: EngineJob[], changes: unknown): { ok: true; changes: Record<string, string> } | { ok: false; error: string } {
+/** 改动：引擎名 = 只换引擎；off / on = 只停用 / 启用。换引擎不会把停用的任务打开 */
+export const ON = "on"
+export function applyChanges(jobs: EngineJob[], cur: Choices, changes: Record<string, string>): { next: Choices; log: Omit<EngineChange, "ts" | "via">[] } {
+  const engines = { ...cur.engines }
+  const paused = new Set(cur.paused)
+  const def = new Map(jobs.map((j) => [j.id, j.default]))
+  const log = Object.entries(changes).map(([job, to]) => {
+    const from = paused.has(job) ? OFF : engines[job] ?? def.get(job) ?? OFF
+    if (to === OFF) paused.add(job)
+    else if (to === ON) paused.delete(job)
+    else engines[job] = to
+    return { job, from, to }
+  })
+  return { next: { engines, paused: [...paused].sort() }, log }
+}
+
+export function validateChanges(jobs: EngineJob[], engines: Record<string, string>, changes: unknown): { ok: true; changes: Record<string, string> } | { ok: false; error: string } {
   if (!isObj(changes) || !Object.keys(changes).length) return { ok: false, error: "需要 engines 对象" }
   const byId = new Map(jobs.map((j) => [j.id, j]))
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(changes)) {
     const j = byId.get(k)
     if (!j) return { ok: false, error: `没有这个任务：${k.slice(0, 40)}` }
-    if (typeof v !== "string" || (v !== OFF && !j.allowed.includes(v))) return { ok: false, error: `${j.group}·${j.label} 不能用这个引擎` }
+    if (v === ON && (engines[k] ?? OFF) === OFF) return { ok: false, error: `${j.group}·${j.label} 还没选过引擎，先选一个` }
+    if (typeof v !== "string" || (v !== OFF && v !== ON && !j.allowed.includes(v))) return { ok: false, error: `${j.group}·${j.label} 不能用这个引擎` }
     out[k] = v
   }
   return { ok: true, changes: out }
 }
 
-/** 「全部切到 X」：不支持 X 的任务保持不动；已停用的也不动（切换引擎不等于重新启用） */
-export function bulkChanges(jobs: EngineJob[], current: Record<string, string>, engine: string): Record<string, string> {
+/** 「在跑的全部切到 X」：不支持 X 的和已停用的保持不动 */
+export function bulkChanges(jobs: EngineJob[], current: Record<string, string>, paused: string[], engine: string): Record<string, string> {
   const out: Record<string, string> = {}
   for (const j of jobs) {
-    if (current[j.id] === engine) continue
-    if (engine === OFF || (current[j.id] !== OFF && j.allowed.includes(engine))) out[j.id] = engine
+    if (paused.includes(j.id) || current[j.id] === OFF || current[j.id] === engine || !j.allowed.includes(engine)) continue
+    out[j.id] = engine
   }
   return out
 }
 
-export function agyShare(rawUsage: string, cap: { share: number; capacity: number; group: string } | null): EnginesState["agy"] {
-  if (!cap) return null
+export type Tone = "bad" | "warn" | "muted"
+
+const hm = (t: number) =>
+  new Date(t * 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })
+const mins = (s: number) => Math.round(s / 60)
+
+/** 一个任务要显示的状态行。结果来自任务自己的日志，不是「模型正常退出」；停用的任务只留上次结果，不算要看的 */
+export function statusLines(s: JobStatus | undefined, paused: boolean): { text: string; tone: Tone }[] {
+  if (!s) return []
+  const out: { text: string; tone: Tone }[] = []
+  const add = (text: string, tone: Tone) => out.push({ text, tone: paused ? "muted" : tone })
+  if (s.missed && !paused) add(s.missed, "bad")
+  const who = s.engine ? ` ${ENGINE_LABEL[s.engine] ?? s.engine}` : ""
+  const at = hm(s.ended ?? s.started ?? 0)
+  if (s.state === "running") add(`正在跑：${hm(s.started ?? 0)} 开工${who}`, "muted")
+  else if (s.state === "blocked") add(`${hm(s.started ?? 0)} 没派：${s.text ?? ""}`, "bad")
+  else if (s.state === "ok") add(`${at}${who} 完成`, "muted")
+  else if (s.state === "warn") add(`${at}${who} 有问题：${s.text ?? ""}`, "warn")
+  else if (s.state === "bad") add(`${at}${who} 失败：${s.text || s.error || ""}`, "bad")
+  else if (s.state === "unknown") add(`${at}${who} 结果不明：${s.text || "没有记录"}`, "warn")
+  if (s.failed_calls) add(`${s.calls} 次模型调用里 ${s.failed_calls} 次失败${s.error ? `：${s.error}` : ""}`, "warn")
+  if (s.tight) add(`用时 ${mins(s.tight.seconds)} 分钟，时限 ${mins(s.tight.limit)} 分钟，快不够了`, "warn")
+  return out
+}
+
+/** 解析 status.json。坏了 / 没有就当没有状态，不影响切换引擎 */
+export function parseStatus(raw: string): Pick<EnginesState, "status" | "status_at" | "agy"> {
   try {
-    const d = JSON.parse(rawUsage)
-    const w = (d.quota_windows ?? []).find((q: { group?: string; window?: string }) => q.group === cap.group && q.window === "weekly")
-    const used = Number(w?.totals?.total ?? d.windows?.d7?.totals?.total)
-    if (!Number.isFinite(used)) return null
-    return { used, cap: (cap.capacity * cap.share) / 100, share: cap.share, resets_at: w?.resets_at ?? null }
+    const d: unknown = JSON.parse(raw)
+    if (!isObj(d) || !isObj(d.jobs)) throw new Error()
+    const agy = isObj(d.agy) && typeof d.agy.blocked === "boolean" ? (d.agy as unknown as AgyShare) : null
+    return { status: d.jobs as Record<string, JobStatus>, status_at: typeof d.generated_at === "string" ? d.generated_at : null, agy }
   } catch {
-    return null
+    return { status: {}, status_at: null, agy: null }
   }
+}
+
+/** 几份改动记录（每行一条 JSON）合起来，新的在前 */
+export function parseChanges(raws: string[], n = 5): EngineChange[] {
+  const rows = raws.flatMap((r) => r.split("\n")).flatMap((l) => {
+    try {
+      const x: unknown = JSON.parse(l)
+      return isObj(x) && ["ts", "via", "job", "from", "to"].every((k) => typeof x[k] === "string") ? [x as unknown as EngineChange] : []
+    } catch { return [] }
+  })
+  return rows.sort((a, b) => (a.ts < b.ts ? 1 : -1)).slice(0, n)
 }
 
 export function fmtYi(n: number): string {
